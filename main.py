@@ -181,4 +181,4 @@ async def get_stock_history(symbol: str, period: str = "3mo"):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 7860)), reload=False)
