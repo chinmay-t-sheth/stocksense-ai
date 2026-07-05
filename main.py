@@ -178,6 +178,16 @@ async def get_stock_history(symbol: str, period: str = "3mo"):
     except Exception as e:
         logger.error(f"History fetch failed for {symbol}: {e}")
         return {"error": str(e)}
+    
+@app.on_event("startup")
+async def startup_event():
+    import os
+    if not os.path.exists("./chroma_db") or not os.listdir("./chroma_db"):
+        logger.info("Building index on startup...")
+        await asyncio.to_thread(build_index, STOCKS)
+        logger.info("Index built.")
+    else:
+        logger.info("Index found — skipping rebuild.")
 
 if __name__ == "__main__":
     import uvicorn
