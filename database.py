@@ -8,9 +8,6 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://stocksense:stocksense@localhost:5432/stocksense")
-
-engine = create_engine(DATABASE_URL, pool_size=10, max_overflow=20)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 class User(Base):
@@ -41,12 +38,31 @@ class StockCache(Base):
     fetched_at = Column(DateTime, server_default=func.now())
     expires_at = Column(DateTime)
 
+# Try to connect — graceful degradation if no DB available
+try:
+    engine = create_engine(DATABASE_URL, pool_size=10, max_overflow=20)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    DB_AVAILABLE = True
+except Exception as e:
+    print(f"[db] Database unavailable: {e}")
+    engine = None
+    SessionLocal = None
+    DB_AVAILABLE = False
+
 def create_tables():
+    if not DB_AVAILABLE:
+        return
     Base.metadata.create_all(bind=engine)
 
 def get_db():
+    if not DB_AVAILABLE or SessionLocal is None:
+        yield None
+        return
     db = SessionLocal()
     try:
         yield db
     finally:
-        db.close()
+        try:
+            db.close()
+        except:
+            pass
