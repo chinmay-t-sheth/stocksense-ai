@@ -10,6 +10,15 @@ import asyncio
 import httpx
 from datetime import datetime, timedelta
 
+def _load_snapshot() -> dict:
+    """Load pre-built snapshot if available (used in cloud deployment)."""
+    snapshot_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_data_snapshot.json")
+    if os.path.exists(snapshot_path):
+        with open(snapshot_path, "r") as f:
+            return json.load(f)
+    return {}
+
+_SNAPSHOT = _load_snapshot()
 STOCKS = [
     # Large cap — Nifty 50 core
     "RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK",
@@ -104,10 +113,9 @@ async def fetch_multiple_async(symbols: list[str]) -> dict:
     return output
 
 def get_stock_data(symbol: str) -> dict:
-    """Sync wrapper — checks Postgres cache first."""
+    """Sync wrapper — checks Postgres cache, then snapshot, then live fetch."""
     try:
         from database import SessionLocal, StockCache
-        from datetime import datetime
         db = SessionLocal()
         cached = db.query(StockCache).filter(
             StockCache.symbol == symbol,
@@ -117,29 +125,41 @@ def get_stock_data(symbol: str) -> dict:
             print(f"[data] cache hit for {symbol}")
             db.close()
             return cached.data
-
-        # Fetch fresh
-        result = asyncio.run(fetch_multiple_async([symbol]))[symbol]
-
-        # Store in Postgres
-        existing = db.query(StockCache).filter(StockCache.symbol == symbol).first()
-        if existing:
-            existing.data = result
-            existing.fetched_at = datetime.now()
-            existing.expires_at = datetime.now() + timedelta(hours=1)
-        else:
-            db.add(StockCache(
-                symbol=symbol,
-                data=result,
-                fetched_at=datetime.now(),
-                expires_at=datetime.now() + timedelta(hours=1)
-            ))
-        db.commit()
         db.close()
+    except Exception:
+        pass
+
+    # Snapshot fallback (cloud deployment — yfinance rate limited)
+    if symbol in _SNAPSHOT:
+        print(f"[data] snapshot hit for {symbol}")
+        return _SNAPSHOT[symbol]
+
+    # Live fetch
+    try:
+        result = asyncio.run(fetch_multiple_async([symbol]))[symbol]
+        try:
+            from database import SessionLocal, StockCache
+            db = SessionLocal()
+            existing = db.query(StockCache).filter(StockCache.symbol == symbol).first()
+            if existing:
+                existing.data = result
+                existing.fetched_at = datetime.now()
+                existing.expires_at = datetime.now() + timedelta(hours=1)
+            else:
+                db.add(StockCache(
+                    symbol=symbol,
+                    data=result,
+                    fetched_at=datetime.now(),
+                    expires_at=datetime.now() + timedelta(hours=1)
+                ))
+            db.commit()
+            db.close()
+        except Exception:
+            pass
         return result
     except Exception as e:
-        print(f"[data] db error: {e}, fetching direct")
-        return asyncio.run(fetch_multiple_async([symbol]))[symbol]
+        print(f"[data] live fetch failed: {e}")
+        return {"symbol": symbol, "error": str(e)}
 
 if __name__ == "__main__":
     import time
