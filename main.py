@@ -50,12 +50,20 @@ except Exception as e:
     logger.warning(f"Database unavailable — running without persistence: {e}")
 
 try:
+    import redis as _redis_test
+    _r = _redis_test.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    _r.ping()
     limiter = Limiter(
         key_func=get_remote_address,
         storage_uri=os.getenv("REDIS_URL", "redis://localhost:6379/0")
     )
+    logger.info("Rate limiter using Redis backend")
 except Exception:
-    limiter = Limiter(key_func=get_remote_address)
+    limiter = Limiter(
+        key_func=get_remote_address,
+        storage_uri="memory://"
+    )
+    logger.info("Rate limiter using memory backend")
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
