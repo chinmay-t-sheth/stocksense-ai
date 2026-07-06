@@ -9,7 +9,7 @@ pinned: false
 
 # StockSense AI
 
-AI-powered stock research agent for NSE-listed Indian equities. Ask questions in natural language — get grounded answers with live market data, confidence scoring, and streaming responses.
+Production-grade AI stock research agent for NSE-listed Indian equities. Ask questions in natural language — get grounded answers with live market data, confidence scoring, and streaming responses.
 
 ## Live Demo
 
@@ -21,35 +21,36 @@ AI-powered stock research agent for NSE-listed Indian equities. Ask questions in
 User Query
     │
     ▼
-┌─────────────────────────────────────────────┐
-│  Classifier (rule-based LLM routing)        │
-│  single_stock / comparison / sector / trend │
-└─────────────────┬───────────────────────────┘
-                  │
-    ┌─────────────▼─────────────┐
-    │  Fetcher                  │
-    │  yfinance + Screener.in   │
-    │  async parallel fetch     │
-    └─────────────┬─────────────┘
-                  │
-    ┌─────────────▼─────────────┐
-    │  Retriever                │
-    │  BM25 + Semantic hybrid   │
-    │  Cross-encoder reranking  │
-    └─────────────┬─────────────┘
-                  │
-    ┌─────────────▼─────────────┐
-    │  Answerer                 │
-    │  Groq — Llama 3.3 70B     │
-    │  SSE streaming            │
-    │  Multi-turn memory        │
-    └─────────────┬─────────────┘
-                  │
-    ┌─────────────▼─────────────┐
-    │  Evaluator                │
-    │  Grounding + confidence   │
-    │  Hallucination detection  │
-    └───────────────────────────┘
+┌─────────────────────────────────────────────────────────┐
+│  FastAPI Backend (async, rate limited, JWT auth)        │
+└─────────────────────────┬───────────────────────────────┘
+                          │
+           ┌──────────────▼──────────────┐
+           │     Redis Cache (TTL 5min)  │
+           │     Cache hit → return      │
+           └──────────────┬──────────────┘
+                          │ cache miss
+                          ▼
+┌─────────────────────────────────────────────────────────┐
+│                  LangGraph Agent                        │
+│                                                         │
+│  ┌─────────┐  ┌─────────┐  ┌──────────┐  ┌─────────┐  │
+│  │Planner  │→ │Fetcher  │→ │Retriever │→ │Answerer │  │
+│  │Classify │  │yfinance │  │BM25 +    │  │Groq LLM │  │
+│  │query    │  │Screener │  │Semantic  │  │Llama 70B│  │
+│  │type     │  │Postgres │  │Reranking │  │Stream   │  │
+│  └─────────┘  └─────────┘  └──────────┘  └─────────┘  │
+└─────────────────────────┬───────────────────────────────┘
+                          │
+           ┌──────────────▼──────────────┐
+           │     Evaluator               │
+           │     Grounding + Confidence  │
+           └──────────────┬──────────────┘
+                          │
+           ┌──────────────▼──────────────┐
+           │     PostgreSQL              │
+           │     Log query + latency     │
+           └─────────────────────────────┘
 ```
 
 ## Tech Stack
@@ -62,27 +63,61 @@ User Query
 | Vector store | ChromaDB | 200 chunks across 50 NSE stocks |
 | Keyword search | BM25 (rank-bm25) | Exact term matching |
 | Re-ranking | CrossEncoder ms-marco-MiniLM-L-6-v2 | Relevance re-scoring |
-| Cache | In-memory TTL cache | 5-min query cache, zero repeat API cost |
+| Query cache | Redis TTL cache | 5-min distributed cache, zero repeat API cost |
+| Stock cache | PostgreSQL + SQLAlchemy | 1-hour stock data cache with expiry |
+| Query logging | PostgreSQL | Every query logged with latency + confidence |
+| Auth | JWT (python-jose) | Register, login, 24-hour token expiry |
+| Rate limiting | slowapi + Redis | 20 req/min per IP |
+| Background jobs | Celery + Redis broker | Scheduled index rebuild at 2 AM IST |
+| Migrations | Alembic | Schema version history |
 | Price data | yfinance async | Live NSE OHLCV data |
 | Fundamental data | Screener.in scrape | ROCE, ROE, PE, book value |
 | MCP server | FastMCP | 3 tools exposed for Claude tool-use |
 | Backend | FastAPI async | REST + SSE endpoints |
 | Frontend | HTML/JS | Chat UI + Chart.js price charts |
+| Containers | Docker + Docker Compose | One-command local setup |
 | Deployment | Hugging Face Spaces | Free live URL |
 
 ## Features
 
-- **Streaming responses** — tokens appear progressively via SSE
-- **Hybrid retrieval** — BM25 keyword + semantic search combined
-- **Cross-encoder re-ranking** — retrieved chunks re-scored for relevance
-- **Multi-turn memory** — entity context carried across follow-up questions
-- **Confidence scoring** — grounding score, coverage score, hallucination check
-- **Price charts** — 1M/3M/6M/1Y charts for 50 stocks via Chart.js
-- **Query cache** — 5-minute TTL cache, repeat queries served instantly
-- **Async parallel fetching** — all stock data fetched concurrently
-- **MCP compatible** — exposes tools for any Claude-powered client
+**AI Layer:**
+- Streaming responses — tokens appear progressively via SSE
+- Hybrid retrieval — BM25 keyword + semantic search combined
+- Cross-encoder re-ranking — retrieved chunks re-scored for relevance
+- Multi-turn memory — entity context carried across follow-up questions
+- Confidence scoring — grounding score, coverage score, hallucination check
+- MCP compatible — exposes tools for any Claude-powered client
 
-## Setup
+**Backend Layer:**
+- JWT authentication — register, login, protected endpoints
+- Rate limiting — 20 requests/minute per IP backed by Redis
+- PostgreSQL persistence — query logs, stock cache, user accounts
+- Redis distributed cache — shared across workers, survives restarts
+- Celery task queue — scheduled index rebuild, cache warming
+- Alembic migrations — schema versioned and trackable
+- Async parallel data fetching — all stocks fetched concurrently
+- Analytics endpoint — query insights from PostgreSQL
+
+**Frontend:**
+- Price charts — 1M/3M/6M/1Y charts for 50 stocks via Chart.js
+- Dark theme chat UI with streaming token rendering
+- Quick query buttons and conversation history
+
+## Local Setup
+
+### Option 1 — Docker Compose (recommended)
+
+```bash
+git clone https://github.com/chinmay-t-sheth/stocksense-ai
+cd stocksense-ai
+cp .env.example .env
+# Add your GROQ_API_KEY to .env
+docker-compose up
+```
+
+Open `http://localhost:7860`
+
+### Option 2 — Manual
 
 ```bash
 git clone https://github.com/chinmay-t-sheth/stocksense-ai
@@ -90,45 +125,90 @@ cd stocksense-ai
 python3.10 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env
+# Add GROQ_API_KEY, DATABASE_URL, REDIS_URL to .env
 ```
 
-Create `.env`:
-```
-GROQ_API_KEY=your_groq_key_here
+Start services:
+```bash
+brew services start postgresql@15
+brew services start redis
 ```
 
-Build ChromaDB index (first time only):
+Run migrations:
+```bash
+alembic upgrade head
+```
+
+Build ChromaDB index:
 ```bash
 python3 -c "from rag import build_index; build_index()"
 ```
 
-Run:
+Start Celery worker:
+```bash
+celery -A tasks worker --loglevel=info
+```
+
+Start app:
 ```bash
 python3 main.py
 ```
 
-Open `http://localhost:8000`
+Open `http://localhost:7860`
 
-## API Endpoints
+## API Reference
 
+### Auth
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | `/query` | Non-streaming query with cache |
+| POST | `/auth/register` | Register new user, returns JWT |
+| POST | `/auth/login` | Login, returns JWT |
+| GET | `/auth/me` | Get current user (requires JWT) |
+
+### Query
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/query` | Non-streaming query with Redis cache |
 | POST | `/query/stream` | SSE streaming query |
+
+### Stocks
+| Method | Endpoint | Description |
+|---|---|---|
 | GET | `/stocks` | List all 50 supported symbols |
-| GET | `/stocks/{symbol}` | Live fundamentals for a stock |
+| GET | `/stocks/{symbol}` | Live fundamentals (Postgres cached) |
 | GET | `/stocks/{symbol}/history` | OHLCV price history |
-| POST | `/index` | Rebuild ChromaDB index |
-| GET | `/cache/stats` | Cache hit rate and size |
-| DELETE | `/cache` | Clear query cache |
+
+### Admin
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/admin/rebuild-index` | Queue Celery index rebuild task |
+| POST | `/admin/warm-cache` | Queue Celery cache warm task |
+| GET | `/admin/task/{task_id}` | Check Celery task status |
+
+### Observability
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/analytics` | Query insights from PostgreSQL |
+| GET | `/cache/stats` | Redis cache hit rate and memory |
+| DELETE | `/cache` | Clear Redis cache |
 | GET | `/health` | Health check |
 
 ## MCP Tools
 
 ```python
 get_stock_info(symbol: str)       # Live fundamentals
-search_stocks(query: str)         # Semantic search
-list_supported_stocks()           # All 50 symbols
+search_stocks(query: str)         # Semantic search over 200 chunks
+list_supported_stocks()           # All 50 NSE symbols
+```
+
+## Database Schema
+
+```sql
+users (id, username, password_hash, is_active, created_at)
+query_log (id, session_id, username, query, query_type, answer,
+           confidence_score, confidence_label, latency_ms, created_at)
+stock_cache (symbol, data, fetched_at, expires_at)
 ```
 
 ## Tests
@@ -142,7 +222,7 @@ pytest test_stocksense.py -v
 
 ```
 stocksense-ai/
-├── main.py              # FastAPI async server + all endpoints
+├── main.py              # FastAPI — all endpoints, auth, rate limiting
 ├── agent.py             # LangGraph 4-node agent + multi-turn memory
 ├── rag.py               # Hybrid search + reranking pipeline
 ├── data.py              # Async parallel yfinance + Screener fusion
@@ -152,8 +232,15 @@ stocksense-ai/
 ├── streamer.py          # Groq SSE token streaming
 ├── hybrid_search.py     # BM25 + semantic hybrid retrieval
 ├── reranker.py          # Cross-encoder re-ranking
-├── cache.py             # In-memory TTL query cache
+├── cache.py             # Redis TTL query cache
+├── database.py          # SQLAlchemy models — User, QueryLog, StockCache
+├── auth.py              # JWT auth — register, login, token verification
+├── tasks.py             # Celery — scheduled jobs, cache warming
 ├── test_stocksense.py   # 14 pytest tests
+├── docker-compose.yml   # postgres + redis + celery + app
+├── Dockerfile           # Container definition
+├── alembic.ini          # Migration config
+├── migrations/          # Schema version history
 ├── frontend/
 │   └── index.html       # Dark theme chat UI + Chart.js price charts
 ├── requirements.txt
@@ -178,3 +265,13 @@ stocksense-ai/
 **Energy/Infra:** RELIANCE, ONGC, COALINDIA, BPCL, GAIL, NTPC, POWERGRID, ADANIPORTS
 
 **Finance:** BAJFINANCE, BAJAJFINSV, LT, TITAN
+
+## Environment Variables
+
+```
+GROQ_API_KEY=           # Required — get from console.groq.com
+DATABASE_URL=           # PostgreSQL connection string
+REDIS_URL=              # Redis connection string
+SECRET_KEY=             # JWT signing secret (change in production)
+PORT=7860               # Server port
+```
