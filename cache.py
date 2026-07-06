@@ -1,81 +1,89 @@
 import time
 import hashlib
 import json
+import os
+import redis
 from typing import Optional
 
-class QueryCache:
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
+class RedisCache:
     def __init__(self, ttl_seconds: int = 300):
-        """
-        In-memory cache with TTL.
-        ttl_seconds: how long a cached result stays valid (default 5 minutes)
-        """
-        self._store: dict = {}
         self.ttl = ttl_seconds
-        self.hits = 0
-        self.misses = 0
+        self.client = redis.from_url(REDIS_URL, decode_responses=True)
+        self._hits = 0
+        self._misses = 0
 
     def _key(self, query: str, history: list) -> str:
-        """Hash query + last 2 history turns into a cache key."""
         recent_history = history[-2:] if history else []
         payload = json.dumps({
             "query": query.strip().lower(),
             "history": recent_history
         }, sort_keys=True)
-        return hashlib.md5(payload.encode()).hexdigest()
+        return f"stocksense:query:{hashlib.md5(payload.encode()).hexdigest()}"
 
     def get(self, query: str, history: list) -> Optional[dict]:
         key = self._key(query, history)
-        entry = self._store.get(key)
-        if entry is None:
-            self.misses += 1
+        try:
+            value = self.client.get(key)
+            if value is None:
+                self._misses += 1
+                return None
+            self._hits += 1
+            print(f"[cache] HIT — key={key[-8:]} hits={self._hits}")
+            return json.loads(value)
+        except Exception as e:
+            print(f"[cache] Redis error on get: {e}")
+            self._misses += 1
             return None
-        if time.time() - entry["timestamp"] > self.ttl:
-            del self._store[key]
-            self.misses += 1
-            return None
-        self.hits += 1
-        print(f"[cache] HIT — key={key[:8]}... hits={self.hits} misses={self.misses}")
-        return entry["result"]
 
     def set(self, query: str, history: list, result: dict):
         key = self._key(query, history)
-        self._store[key] = {
-            "result": result,
-            "timestamp": time.time()
-        }
-        print(f"[cache] SET — key={key[:8]}... store_size={len(self._store)}")
+        try:
+            self.client.set(key, json.dumps(result), ex=self.ttl)
+            print(f"[cache] SET — key={key[-8:]}")
+        except Exception as e:
+            print(f"[cache] Redis error on set: {e}")
 
     def stats(self) -> dict:
-        return {
-            "hits": self.hits,
-            "misses": self.misses,
-            "size": len(self._store),
-            "hit_rate": round(self.hits / max(self.hits + self.misses, 1), 2)
-        }
+        try:
+            info = self.client.info()
+            keys = self.client.dbsize()
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "size": keys,
+                "hit_rate": round(self._hits / max(self._hits + self._misses, 1), 2),
+                "redis_memory_mb": round(info["used_memory"] / 1024 / 1024, 2),
+                "redis_connected_clients": info["connected_clients"],
+                "backend": "redis"
+            }
+        except Exception as e:
+            return {"error": str(e), "backend": "redis"}
 
     def clear(self):
-        self._store.clear()
-        self.hits = 0
-        self.misses = 0
+        try:
+            keys = self.client.keys("stocksense:query:*")
+            if keys:
+                self.client.delete(*keys)
+            self._hits = 0
+            self._misses = 0
+        except Exception as e:
+            print(f"[cache] Redis error on clear: {e}")
 
 
-# Singleton instance — shared across all requests
-cache = QueryCache(ttl_seconds=300)
+# Singleton
+cache = RedisCache(ttl_seconds=300)
 
 
 if __name__ == "__main__":
-    c = QueryCache(ttl_seconds=5)
+    c = RedisCache(ttl_seconds=5)
 
-    # Simulate cache miss then hit
-    result = {"answer": "TCS has PE of 15.3", "query_type": "single_stock"}
+    print("Miss:", c.get("test query", []))
+    c.set("test query", [], {"answer": "TCS PE is 15.3"})
+    print("Hit:", c.get("test query", []))
+    print("Stats:", c.stats())
 
-    print("First get (miss):", c.get("Tell me about TCS", []))
-    c.set("Tell me about TCS", [], result)
-    print("Second get (hit):", c.get("Tell me about TCS", []))
-
-    # Test TTL expiry
-    print("\nWaiting 6 seconds for TTL expiry...")
+    print("Waiting 6 seconds for TTL expiry...")
     time.sleep(6)
-    print("After TTL (miss):", c.get("Tell me about TCS", []))
-
-    print("\nStats:", c.stats())
+    print("After TTL:", c.get("test query", []))

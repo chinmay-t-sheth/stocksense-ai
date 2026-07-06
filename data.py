@@ -8,6 +8,7 @@ import json
 import re
 import asyncio
 import httpx
+from datetime import datetime, timedelta
 
 STOCKS = [
     # Large cap — Nifty 50 core
@@ -102,9 +103,43 @@ async def fetch_multiple_async(symbols: list[str]) -> dict:
             output[sym] = result
     return output
 
-# Sync wrapper for backward compatibility
 def get_stock_data(symbol: str) -> dict:
-    return asyncio.run(fetch_multiple_async([symbol]))[symbol]
+    """Sync wrapper — checks Postgres cache first."""
+    try:
+        from database import SessionLocal, StockCache
+        from datetime import datetime
+        db = SessionLocal()
+        cached = db.query(StockCache).filter(
+            StockCache.symbol == symbol,
+            StockCache.expires_at > datetime.now()
+        ).first()
+        if cached:
+            print(f"[data] cache hit for {symbol}")
+            db.close()
+            return cached.data
+
+        # Fetch fresh
+        result = asyncio.run(fetch_multiple_async([symbol]))[symbol]
+
+        # Store in Postgres
+        existing = db.query(StockCache).filter(StockCache.symbol == symbol).first()
+        if existing:
+            existing.data = result
+            existing.fetched_at = datetime.now()
+            existing.expires_at = datetime.now() + timedelta(hours=1)
+        else:
+            db.add(StockCache(
+                symbol=symbol,
+                data=result,
+                fetched_at=datetime.now(),
+                expires_at=datetime.now() + timedelta(hours=1)
+            ))
+        db.commit()
+        db.close()
+        return result
+    except Exception as e:
+        print(f"[data] db error: {e}, fetching direct")
+        return asyncio.run(fetch_multiple_async([symbol]))[symbol]
 
 if __name__ == "__main__":
     import time

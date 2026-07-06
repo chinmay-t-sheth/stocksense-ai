@@ -3,3 +3,5 @@ venv/
 __pycache__/
 *.pyc
 chroma_db/
+migrations/versions/*.pyc
+*.egg-info/

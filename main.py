@@ -2,11 +2,11 @@ import os
 import asyncio
 import logging
 import json
-from fastapi import FastAPI, BackgroundTasks
+from fastapi import FastAPI, BackgroundTasks, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from sse_starlette.sse import EventSourceResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from agent import run_query
 from rag import build_index, retrieve
 from data import STOCKS, fetch_multiple_async
@@ -17,6 +17,19 @@ from dotenv import load_dotenv
 from cache import cache
 import yfinance as yf
 import pandas as pd
+from database import get_db, QueryLog, StockCache, create_tables
+from sqlalchemy.orm import Session
+from fastapi import Depends
+import time
+from datetime import datetime, timedelta
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from fastapi import Request
+from auth import (
+    User, hash_password, verify_password,
+    create_access_token, get_current_user, require_auth
+)
 
 load_dotenv()
 
@@ -30,6 +43,10 @@ if not os.getenv("GROQ_API_KEY"):
     raise RuntimeError("GROQ_API_KEY missing from .env")
 
 app = FastAPI(title="StockSense AI", version="2.0.0")
+create_tables()
+limiter = Limiter(key_func=get_remote_address, storage_uri=os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
 
 class QueryRequest(BaseModel):
@@ -44,8 +61,10 @@ async def root():
     return FileResponse("frontend/index.html")
 
 @app.post("/query")
-async def query_endpoint(req: QueryRequest):
+@limiter.limit("20/minute")
+async def query_endpoint(request: Request, req: QueryRequest, db: Session = Depends(get_db)):
     logger.info(f"Query received: {req.query}")
+    start_time = time.time()
 
     # Check cache first
     cached = cache.get(req.query, req.history)
@@ -55,7 +74,23 @@ async def query_endpoint(req: QueryRequest):
 
     try:
         result = await asyncio.to_thread(run_query, req.query, req.history)
-        logger.info(f"Query answered: confidence={result['evaluation']['confidence_label']}")
+        latency_ms = int((time.time() - start_time) * 1000)
+        logger.info(f"Query answered: confidence={result['evaluation']['confidence_label']} latency={latency_ms}ms")
+
+        # Log to PostgreSQL
+        log_entry = QueryLog(
+            session_id=req.query[:64],
+            username=None,
+            query=req.query,
+            query_type=result["query_type"],
+            answer=result["answer"],
+            confidence_score=result["evaluation"]["confidence_score"],
+            confidence_label=result["evaluation"]["confidence_label"],
+            latency_ms=latency_ms
+)
+        db.add(log_entry)
+        db.commit()
+
         response = {
             "answer": result["answer"],
             "query_type": result["query_type"],
@@ -64,6 +99,7 @@ async def query_endpoint(req: QueryRequest):
         }
         cache.set(req.query, req.history, response)
         return response
+
     except Exception as e:
         logger.error(f"Query failed: {e}")
         return {
@@ -84,7 +120,8 @@ async def clear_cache():
     return {"status": "cleared"}
 
 @app.post("/query/stream")
-async def query_stream(req: QueryRequest):
+@limiter.limit("20/minute")
+async def query_stream(request: Request, req: QueryRequest):
     logger.info(f"Stream query: {req.query}")
 
     classification = await asyncio.to_thread(classify_query, req.query)
@@ -133,13 +170,42 @@ async def list_stocks():
     return {"stocks": STOCKS}
 
 @app.get("/stocks/{symbol}")
-async def get_stock(symbol: str):
+async def get_stock(symbol: str, db: Session = Depends(get_db)):
     symbol = symbol.upper()
     if symbol not in STOCKS:
         return {"error": f"{symbol} not supported"}
-    logger.info(f"Fetching live data for {symbol}")
+
+    # Check Postgres cache first
+    from database import StockCache
+    from datetime import datetime
+    cached = db.query(StockCache).filter(
+        StockCache.symbol == symbol,
+        StockCache.expires_at > datetime.now()
+    ).first()
+    if cached:
+        logger.info(f"[stocks] cache hit for {symbol}")
+        return cached.data
+
+    logger.info(f"[stocks] fetching live data for {symbol}")
     results = await fetch_multiple_async([symbol])
-    return results[symbol]
+    data = results[symbol]
+
+    # Store in Postgres
+    from datetime import timedelta
+    existing = db.query(StockCache).filter(StockCache.symbol == symbol).first()
+    if existing:
+        existing.data = data
+        existing.fetched_at = datetime.now()
+        existing.expires_at = datetime.now() + timedelta(hours=1)
+    else:
+        db.add(StockCache(
+            symbol=symbol,
+            data=data,
+            fetched_at=datetime.now(),
+            expires_at=datetime.now() + timedelta(hours=1)
+        ))
+    db.commit()
+    return data
 
 @app.get("/health")
 async def health():
@@ -188,6 +254,106 @@ async def startup_event():
         logger.info("Index built.")
     else:
         logger.info("Index found — skipping rebuild.")
+
+@app.get("/analytics")
+async def analytics(db: Session = Depends(get_db)):
+    from sqlalchemy import func, desc
+    from database import QueryLog
+
+    total = db.query(func.count(QueryLog.id)).scalar()
+    avg_confidence = db.query(func.avg(QueryLog.confidence_score)).scalar()
+    avg_latency = db.query(func.avg(QueryLog.latency_ms)).scalar()
+
+    by_type = db.query(
+        QueryLog.query_type,
+        func.count(QueryLog.id).label("count")
+    ).group_by(QueryLog.query_type).all()
+
+    by_label = db.query(
+        QueryLog.confidence_label,
+        func.count(QueryLog.id).label("count")
+    ).group_by(QueryLog.confidence_label).all()
+
+    recent = db.query(QueryLog).order_by(
+        desc(QueryLog.created_at)
+    ).limit(5).all()
+
+    return {
+        "total_queries": total,
+        "avg_confidence": round(float(avg_confidence or 0), 3),
+        "avg_latency_ms": round(float(avg_latency or 0)),
+        "by_query_type": {r.query_type: r.count for r in by_type},
+        "by_confidence_label": {r.confidence_label: r.count for r in by_label},
+        "recent_queries": [
+            {
+                "query": r.query,
+                "query_type": r.query_type,
+                "confidence": r.confidence_label,
+                "latency_ms": r.latency_ms,
+                "created_at": str(r.created_at)
+            }
+            for r in recent
+        ]
+    }
+
+@app.post("/admin/rebuild-index")
+async def trigger_rebuild():
+    from tasks import rebuild_index_task
+    task = rebuild_index_task.delay()
+    logger.info(f"Index rebuild triggered — task_id={task.id}")
+    return {"status": "queued", "task_id": task.id}
+
+@app.post("/admin/warm-cache")
+async def trigger_warm_cache():
+    from tasks import warm_stock_cache_task
+    task = warm_stock_cache_task.delay()
+    return {"status": "queued", "task_id": task.id}
+
+@app.get("/admin/task/{task_id}")
+async def get_task_status(task_id: str):
+    from tasks import celery_app
+    result = celery_app.AsyncResult(task_id)
+    return {
+        "task_id": task_id,
+        "status": result.status,
+        "result": result.result if result.ready() else None
+    }
+
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=50)
+    password: str = Field(..., min_length=6)
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+@app.post("/auth/register")
+async def register(req: RegisterRequest, db: Session = Depends(get_db)):
+    existing = db.query(User).filter(User.username == req.username).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Username already exists")
+    user = User(
+        username=req.username,
+        password_hash=hash_password(req.password)
+    )
+    db.add(user)
+    db.commit()
+    token = create_access_token({"sub": req.username})
+    logger.info(f"New user registered: {req.username}")
+    return {"access_token": token, "token_type": "bearer", "username": req.username}
+
+@app.post("/auth/login")
+async def login(req: LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.username == req.username).first()
+    if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = create_access_token({"sub": req.username})
+    logger.info(f"User logged in: {req.username}")
+    return {"access_token": token, "token_type": "bearer", "username": req.username}
+
+@app.get("/auth/me")
+async def get_me(username: str = Depends(require_auth)):
+    return {"username": username}
 
 if __name__ == "__main__":
     import uvicorn
