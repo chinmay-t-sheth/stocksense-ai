@@ -4,6 +4,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.sql import func
 from dotenv import load_dotenv
+from sqlalchemy import Date
 
 load_dotenv()
 
@@ -37,6 +38,29 @@ class StockCache(Base):
     data = Column(JSON)
     fetched_at = Column(DateTime, server_default=func.now())
     expires_at = Column(DateTime)
+
+class StockRanking(Base):
+    __tablename__ = "stock_rankings"
+    id = Column(Integer, primary_key=True, index=True)
+    symbol = Column(String(20), index=True)
+    rank = Column(Integer)
+    combined_score = Column(Float)
+    mag_norm = Column(Float)
+    trend_norm = Column(Float)
+    mag_score = Column(Float)
+    mag_bias = Column(String(20))
+    mag_p_abs2 = Column(Float)
+    mag_p_abs3 = Column(Float)
+    mag_mean_abs = Column(Float)
+    trend_score = Column(Float)
+    trend_direction = Column(String(10))
+    avg_r2 = Column(Float)
+    avg_ha_score = Column(Float)
+    total_days = Column(Integer)
+    up_days = Column(Integer)
+    down_days = Column(Integer)
+    ranked_at = Column(DateTime, server_default=func.now())
+    run_date = Column(String(10), index=True)
 
 # Try to connect — graceful degradation if no DB available
 try:

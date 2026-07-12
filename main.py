@@ -373,6 +373,31 @@ async def login(req: LoginRequest, db: Session = Depends(get_db)):
 async def get_me(username: str = Depends(require_auth)):
     return {"username": username}
 
+@app.get("/stocks/rank")
+async def get_stock_rankings(top: int = 20, db: Session = Depends(get_db)):
+    if not db:
+        return {"error": "Rankings unavailable in demo deployment", "rankings": []}
+    try:
+        from ranker import get_rankings_from_db
+        rankings = get_rankings_from_db(db, top_n=top)
+        if not rankings:
+            return {
+                "message": "No rankings available yet. Trigger /admin/run-ranker to generate.",
+                "rankings": []
+            }
+        return {"rankings": rankings, "count": len(rankings)}
+    except Exception as e:
+        return {"error": str(e), "rankings": []}
+
+@app.post("/admin/run-ranker")
+async def trigger_ranker():
+    try:
+        from tasks import run_daily_rank_task
+        task = run_daily_rank_task.delay()
+        return {"status": "queued", "task_id": task.id}
+    except Exception as e:
+        return {"error": str(e)}
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 7860)), reload=False)

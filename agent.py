@@ -36,6 +36,25 @@ def planner_node(state: AgentState) -> AgentState:
 def fetcher_node(state: AgentState) -> AgentState:
     entities = state["entities"]
     fetched = {}
+
+    if state["query_type"] == "ranking":
+        try:
+            from database import SessionLocal
+            from ranker import get_rankings_from_db
+            db = SessionLocal()
+            rankings = get_rankings_from_db(db, top_n=10)
+            db.close()
+            if rankings:
+                fetched["rankings"] = rankings
+                print(f"[fetcher] loaded {len(rankings)} rankings from DB")
+            else:
+                fetched["rankings"] = []
+                print("[fetcher] no rankings in DB yet")
+        except Exception as e:
+            print(f"[fetcher] ranking fetch failed: {e}")
+            fetched["rankings"] = []
+        return {**state, "fetched_data": fetched}
+
     if entities:
         for symbol in entities[:2]:
             try:
@@ -78,14 +97,25 @@ def answerer_node(state: AgentState) -> AgentState:
     for chunk in chunks:
         context_parts.append(chunk)
 
-    if fetched:
+    if fetched.get("rankings"):
+        context_parts.append("\n=== Today's Intraday Rankings ===")
+        context_parts.append("Rank | Symbol | Score | Magnitude | Trend | Bias | Direction")
+        for r in fetched["rankings"]:
+            context_parts.append(
+                f"#{r['rank']} {r['symbol']} — Combined: {r['combined_score']}, "
+                f"Magnitude: {r['mag_norm']}, Trend: {r['trend_norm']}, "
+                f"Bias: {r['mag_bias']}, Direction: {r['trend_direction']}, "
+                f"R²: {r['avg_r2']}, HA Score: {r['avg_ha_score']}"
+            )
+    elif fetched:
         context_parts.append("\n=== Live Data ===")
         for symbol, data in fetched.items():
-            context_parts.append(
-                f"{symbol}: Price ₹{data.get('current_price')}, "
-                f"PE {data.get('pe_ratio')}, ROE {data.get('roe')}, "
-                f"Sector {data.get('sector')}"
-            )
+            if symbol != "rankings":
+                context_parts.append(
+                    f"{symbol}: Price ₹{data.get('current_price')}, "
+                    f"PE {data.get('pe_ratio')}, ROE {data.get('roe')}, "
+                    f"Sector {data.get('sector')}"
+                )
 
     context = "\n".join(context_parts)
 

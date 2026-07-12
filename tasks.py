@@ -52,3 +52,74 @@ def warm_stock_cache_task():
         return {"status": "success", "warmed": len(results)}
     except Exception as e:
         return {"status": "error", "error": str(e)}
+    
+@celery_app.task(bind=True, max_retries=2, default_retry_delay=300)
+def run_daily_rank_task(self):
+    """
+    Runs two-pass ranker for all 50 stocks.
+    Stores results in Postgres stock_rankings table.
+    Scheduled at 9:30 AM IST daily.
+    """
+    try:
+        print("[celery] Starting daily rank task...")
+        from data import STOCKS
+        from ranker import run
+        from database import SessionLocal, StockRanking
+        from datetime import date
+
+        df = run(STOCKS)
+        if df is None or df.empty:
+            print("[celery] Ranker returned no results")
+            return {"status": "no_results"}
+
+        today = str(date.today())
+        db = SessionLocal()
+
+        # Clear today's existing rankings
+        db.query(StockRanking).filter(
+            StockRanking.run_date == today
+        ).delete()
+
+        # Insert new rankings
+        for _, row in df.iterrows():
+            entry = StockRanking(
+                symbol=str(row.get('symbol', '')),
+                rank=int(row.get('Rank', 0)),
+                combined_score=float(row.get('combined_score', 0)),
+                mag_norm=float(row.get('mag_norm', 0)),
+                trend_norm=float(row.get('trend_norm', 0)),
+                mag_score=float(row.get('mag_score', 0)),
+                mag_bias=str(row.get('mag_mag_bias', '')),
+                mag_p_abs2=float(row.get('mag_p_abs2', 0)),
+                mag_p_abs3=float(row.get('mag_p_abs3', 0)),
+                mag_mean_abs=float(row.get('mag_mean_abs', 0)),
+                trend_score=float(row.get('trend_score', 0)),
+                trend_direction=str(row.get('trend_direction', '')),
+                avg_r2=float(row.get('avg_r2', 0)),
+                avg_ha_score=float(row.get('avg_ha_score', 0)),
+                total_days=int(row.get('total_days', 0)),
+                up_days=int(row.get('up_days', 0)),
+                down_days=int(row.get('down_days', 0)),
+                run_date=today
+            )
+            db.add(entry)
+
+        db.commit()
+        db.close()
+        print(f"[celery] Ranked {len(df)} stocks, stored in Postgres")
+        return {"status": "success", "stocks_ranked": len(df), "date": today}
+
+    except Exception as e:
+        print(f"[celery] Rank task failed: {e}")
+        raise self.retry(exc=e)
+    
+celery_app.conf.beat_schedule = {
+    "rebuild-index-every-24h": {
+        "task": "tasks.rebuild_index_task",
+        "schedule": crontab(hour=2, minute=0),
+    },
+    "daily-stock-ranking": {
+        "task": "tasks.run_daily_rank_task",
+        "schedule": crontab(hour=4, minute=0),  # 9:30 AM IST = 4:00 AM UTC
+    },
+}
