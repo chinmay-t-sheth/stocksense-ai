@@ -62,12 +62,11 @@ def run_daily_rank_task(self):
     """
     try:
         print("[celery] Starting daily rank task...")
-        from data import STOCKS
-        from ranker import run
+        from ranker import run, RANKER_SYMBOLS
         from database import SessionLocal, StockRanking
         from datetime import date
 
-        df = run(STOCKS)
+        df = run(RANKER_SYMBOLS)
         if df is None or df.empty:
             print("[celery] Ranker returned no results")
             return {"status": "no_results"}

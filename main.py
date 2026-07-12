@@ -154,33 +154,28 @@ async def clear_cache():
 async def query_stream(request: Request, req: QueryRequest):
     logger.info(f"Stream query: {req.query}")
 
-    classification = await asyncio.to_thread(classify_query, req.query)
-    chunks = await asyncio.to_thread(retrieve, req.query, 5)
-
-    context_parts = ["=== Retrieved Context ==="] + chunks
-    context = "\n".join(context_parts)
-    prompt = f"Context:\n{context}\n\nQuestion: {req.query}"
+    # Run the full agent pipeline (planner → fetcher → retriever → answerer)
+    result = await asyncio.to_thread(run_query, req.query, req.history)
+    answer = result["answer"]
 
     async def event_generator():
-        full_answer = ""
+        # Stream the pre-computed answer token by token
+        full_text = ""
         try:
-            for token in stream_answer(prompt, req.history):
-                full_answer += token.replace('\\n', '\n')
+            for token in answer.replace('\\n', '\n'):
+                full_text += token
                 yield {
                     "event": "token",
                     "data": json.dumps({"t": token})
                 }
 
-            evaluation = score_confidence(full_answer, chunks)
+            evaluation = result["evaluation"]
             yield {
                 "event": "done",
                 "data": json.dumps({
-                    "query_type": classification["query_type"],
+                    "query_type": result["query_type"],
                     "confidence": evaluation,
-                    "history": req.history + [{
-                        "query": req.query,
-                        "answer": full_answer
-                    }]
+                    "history": result["history"]
                 })
             }
         except Exception as e:
@@ -299,6 +294,77 @@ async def startup_event():
         logger.info("Index built.")
     else:
         logger.info("Index found — skipping rebuild.")
+
+    # Check if today's rankings exist; if not, run quick ranker in background
+    try:
+        from database import SessionLocal, StockRanking, DB_AVAILABLE
+        from datetime import date
+        if DB_AVAILABLE:
+            db = SessionLocal()
+            today = str(date.today())
+            count = db.query(StockRanking).filter(
+                StockRanking.run_date == today
+            ).count()
+            db.close()
+            if count == 0:
+                logger.info("No rankings for today — starting background quick-rank...")
+                asyncio.get_event_loop().run_in_executor(None, _run_startup_ranker)
+            else:
+                logger.info(f"Found {count} rankings for today — skipping startup rank.")
+    except Exception as e:
+        logger.warning(f"Startup ranking check failed: {e}")
+
+
+def _run_startup_ranker():
+    """Run a quick rank on startup and store results in Postgres."""
+    try:
+        from ranker import get_top_stocks, QUICK_RANK_SYMBOLS, run
+        from database import SessionLocal, StockRanking, DB_AVAILABLE
+        from datetime import date
+
+        if not DB_AVAILABLE:
+            return
+
+        logger.info(f"[startup-ranker] Ranking {len(QUICK_RANK_SYMBOLS)} stocks...")
+        df = run(QUICK_RANK_SYMBOLS)
+        if df is None or df.empty:
+            logger.warning("[startup-ranker] No results")
+            return
+
+        today = str(date.today())
+        db = SessionLocal()
+
+        # Clear any partial data for today
+        db.query(StockRanking).filter(StockRanking.run_date == today).delete()
+
+        for _, row in df.iterrows():
+            entry = StockRanking(
+                symbol=str(row.get('symbol', '')),
+                rank=int(row.get('Rank', 0)),
+                combined_score=float(row.get('combined_score', 0)),
+                mag_norm=float(row.get('mag_norm', 0)),
+                trend_norm=float(row.get('trend_norm', 0)),
+                mag_score=float(row.get('mag_score', 0)),
+                mag_bias=str(row.get('mag_mag_bias', '')),
+                mag_p_abs2=float(row.get('mag_p_abs2', 0)),
+                mag_p_abs3=float(row.get('mag_p_abs3', 0)),
+                mag_mean_abs=float(row.get('mag_mean_abs', 0)),
+                trend_score=float(row.get('trend_score', 0)),
+                trend_direction=str(row.get('trend_direction', '')),
+                avg_r2=float(row.get('avg_r2', 0)),
+                avg_ha_score=float(row.get('avg_ha_score', 0)),
+                total_days=int(row.get('total_days', 0)),
+                up_days=int(row.get('up_days', 0)),
+                down_days=int(row.get('down_days', 0)),
+                run_date=today
+            )
+            db.add(entry)
+
+        db.commit()
+        db.close()
+        logger.info(f"[startup-ranker] Stored {len(df)} rankings for {today}")
+    except Exception as e:
+        logger.error(f"[startup-ranker] Failed: {e}")
 
 @app.get("/analytics")
 async def analytics(db: Session = Depends(get_db)):

@@ -38,6 +38,7 @@ def fetcher_node(state: AgentState) -> AgentState:
     fetched = {}
 
     if state["query_type"] == "ranking":
+        # Step 1: Try pre-computed rankings from Postgres
         try:
             from database import SessionLocal
             from ranker import get_rankings_from_db
@@ -48,11 +49,39 @@ def fetcher_node(state: AgentState) -> AgentState:
                 fetched["rankings"] = rankings
                 print(f"[fetcher] loaded {len(rankings)} rankings from DB")
             else:
+                print("[fetcher] no rankings in DB — running live ranker...")
                 fetched["rankings"] = []
-                print("[fetcher] no rankings in DB yet")
         except Exception as e:
-            print(f"[fetcher] ranking fetch failed: {e}")
+            print(f"[fetcher] ranking DB fetch failed: {e}")
             fetched["rankings"] = []
+
+        # Step 2: If DB had nothing, run the ranker live (quick mode ~50 stocks)
+        if not fetched["rankings"]:
+            try:
+                from ranker import get_top_stocks
+                live_results = get_top_stocks(top_n=10, quick=True)
+                if live_results:
+                    # Format live results to match DB format
+                    formatted = []
+                    for i, r in enumerate(live_results):
+                        formatted.append({
+                            "rank": i + 1,
+                            "symbol": r.get("symbol", ""),
+                            "combined_score": r.get("combined_score", 0),
+                            "mag_norm": r.get("mag_norm", 0),
+                            "trend_norm": r.get("trend_norm", 0),
+                            "mag_bias": r.get("mag_mag_bias", ""),
+                            "trend_direction": r.get("trend_direction", ""),
+                            "avg_r2": r.get("avg_r2", 0),
+                            "avg_ha_score": r.get("avg_ha_score", 0),
+                            "mag_p_abs2": r.get("mag_p_abs2", 0),
+                            "ranked_at": "live"
+                        })
+                    fetched["rankings"] = formatted
+                    print(f"[fetcher] live ranker returned {len(formatted)} stocks")
+            except Exception as e:
+                print(f"[fetcher] live ranker failed: {e}")
+
         return {**state, "fetched_data": fetched}
 
     if entities:
@@ -119,15 +148,33 @@ def answerer_node(state: AgentState) -> AgentState:
 
     context = "\n".join(context_parts)
 
-    # Build conversation history for multi-turn
+    # Choose system prompt based on whether we have ranking data
+    has_rankings = bool(fetched.get("rankings"))
+
+    if has_rankings:
+        system_content = (
+            "You are StockSense AI, a stock research assistant for Indian NSE markets. "
+            "The user is asking about INTRADAY stock rankings. "
+            "You MUST answer using the provided ranking data which is based on a two-pass intraday ranker: "
+            "(1) MAGNITUDE — how aggressively a stock moves intraday (2%+ and 3%+ daily moves), "
+            "(2) TREND-PERSISTENCE — R² trend quality and Heikin-Ashi consistency (how cleanly it trends). "
+            "Combined Score = 50% Magnitude + 50% Trend. Higher score = better for intraday trading. "
+            "Explain WHY each stock ranks well using its magnitude bias (UPWARD/DOWNWARD/BOTH SIDES), "
+            "trend direction, R² score, and HA score. "
+            "Do NOT use PE ratio, ROE, or other fundamental metrics — this is about intraday price action. "
+            "Keep answers to 5-8 sentences. Be specific, cite the scores."
+        )
+    else:
+        system_content = (
+            "You are StockSense AI, a stock research assistant for Indian NSE markets. "
+            "Answer using ONLY the provided context. Be specific, cite numbers. "
+            "Keep answers to 3-5 sentences. If context is insufficient, say so clearly."
+        )
+
     messages = [
         {
             "role": "system",
-            "content": (
-                "You are StockSense AI, a stock research assistant for Indian NSE markets. "
-                "Answer using ONLY the provided context. Be specific, cite numbers. "
-                "Keep answers to 3-5 sentences. If context is insufficient, say so clearly."
-            )
+            "content": system_content
         }
     ]
 

@@ -58,6 +58,63 @@ W_HA = 0.50
 W_MAG = 0.50   # magnitude weight in final combined score
 W_TREND = 0.50 # trend-persistence weight in final combined score
 
+# ── Canonical symbol universe for ranking ───────────────────────────────
+RANKER_SYMBOLS = [
+    "360ONE", "ABB", "APLAPOLLO", "AUBANK", "ADANIENSOL", "ADANIENT",
+    "ADANIGREEN", "ADANIPORTS", "ADANIPOWER", "ABCAPITAL", "ALKEM",
+    "AMBER", "AMBUJACEM", "ANGELONE", "APOLLOHOSP", "ASHOKLEY",
+    "ASIANPAINT", "ASTRAL", "AUROPHARMA", "DMART", "AXISBANK",
+    "BSE", "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BAJAJHLDNG",
+    "BANDHANBNK", "BANKBARODA", "BANKINDIA", "BDL", "BEL",
+    "BHARATFORG", "BHEL", "BPCL", "BHARTIARTL", "BIOCON",
+    "BLUESTARCO", "BOSCHLTD", "BRITANNIA", "CGPOWER", "CANBK",
+    "CDSL", "CHOLAFIN", "CIPLA", "COALINDIA", "COCHINSHIP",
+    "COFORGE", "COLPAL", "CAMS", "CONCOR", "CROMPTON", "CUMMINSIND",
+    "DLF", "DABUR", "DALBHARAT", "DELHIVERY", "DIVISLAB", "DIXON",
+    "DRREDDY", "ETERNAL", "EICHERMOT", "EXIDEIND", "FORCEMOT",
+    "NYKAA", "FORTIS", "GAIL", "GMRAIRPORT", "GLENMARK",
+    "GODFRYPHLP", "GODREJCP", "GODREJPROP", "GRASIM", "HCLTECH",
+    "HDFCAMC", "HDFCBANK", "HDFCLIFE", "HAVELLS", "HEROMOTOCO",
+    "HINDALCO", "HAL", "HINDPETRO", "HINDUNILVR", "HINDZINC",
+    "POWERINDIA", "HYUNDAI", "ICICIBANK", "ICICIGI", "ICICIPRULI",
+    "IDFCFIRSTB", "ITC", "INDIANB", "IEX", "IOC", "IRFC", "IREDA",
+    "INDUSTOWER", "INDUSINDBK", "NAUKRI", "INFY", "INOXWIND",
+    "INDIGO", "JINDALSTEL", "JSWENERGY", "JSWSTEEL", "JIOFIN",
+    "JUBLFOOD", "KEI", "KPITTECH", "KALYANKJIL", "KAYNES",
+    "KFINTECH", "KOTAKBANK", "LTF", "LICHSGFIN", "LTM", "LT",
+    "LAURUSLABS", "LICI", "LODHA", "LUPIN", "M&M", "MANAPPURAM",
+    "MANKIND", "MARICO", "MARUTI", "MFSL", "MAXHEALTH", "MAZDOCK",
+    "MOTILALOFS", "MPHASIS", "MCX", "MUTHOOTFIN", "NBCC", "NHPC",
+    "NMDC", "NTPC", "NATIONALUM", "NESTLEIND", "NAM-INDIA", "NUVAMA",
+    "OBEROIRLTY", "ONGC", "OIL", "PAYTM", "OFSS", "POLICYBZR",
+    "PGEL", "PIIND", "PNBHOUSING", "PAGEIND", "PATANJALI",
+    "PERSISTENT", "PETRONET", "PIDILITIND", "POLYCAB", "PFC",
+    "POWERGRID", "PREMIERENE", "PRESTIGE", "PNB", "RBLBANK",
+    "RECLTD", "RVNL", "RELIANCE", "SBICARD", "SBILIFE",
+    "SHREECEM", "SRF", "MOTHERSON", "SHRIRAMFIN", "SIEMENS",
+    "SOLARINDS", "SONACOMS", "SBIN", "SAIL", "SUNPHARMA",
+    "SUPREMEIND", "SUZLON", "SWIGGY", "TATACONSUM", "TVSMOTOR",
+    "TCS", "TATAELXSI", "TMPV", "TATAPOWER", "TATASTEEL", "TECHM",
+    "FEDERALBNK", "INDHOTEL", "PHOENIXLTD", "TITAN", "TORNTPHARM",
+    "TRENT", "TIINDIA", "UNOMINDA", "UPL", "ULTRACEMCO", "UNIONBANK",
+    "UNITDSPR", "VBL", "VEDL", "VMM", "IDEA", "VOLTAS",
+    "WAAREEENER", "WIPRO", "YESBANK", "ZYDUSLIFE",
+]
+
+# Quick-rank subset for live/startup use (top liquid names)
+QUICK_RANK_SYMBOLS = [
+    "RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK",
+    "AXISBANK", "SBIN", "BAJFINANCE", "KOTAKBANK", "LT",
+    "WIPRO", "HCLTECH", "TECHM", "MARUTI", "TITAN",
+    "SUNPHARMA", "DRREDDY", "CIPLA", "ITC", "HINDUNILVR",
+    "ADANIPORTS", "NTPC", "POWERGRID", "TATASTEEL", "JSWSTEEL",
+    "BHARTIARTL", "INDUSINDBK", "TATAPOWER", "COALINDIA", "ONGC",
+    "BAJAJ-AUTO", "HEROMOTOCO", "EICHERMOT", "TVSMOTOR", "M&M",
+    "DLF", "GODREJPROP", "OBEROIRLTY", "TRENT", "DIXON",
+    "POLYCAB", "HAL", "BEL", "JINDALSTEL", "HINDALCO",
+    "VEDL", "BPCL", "GAIL", "PERSISTENT", "COFORGE",
+]
+
 
 # ---------------------------------------------------------------------------
 # UTILITY: Percentile ranking
@@ -588,56 +645,22 @@ def run(symbols: list) -> pd.DataFrame:
 
 
 if __name__ == "__main__":
-    DEFAULT = [
-        "360ONE", "ABB", "APLAPOLLO", "AUBANK", "ADANIENSOL", "ADANIENT",
-        "ADANIGREEN", "ADANIPORTS", "ADANIPOWER", "ABCAPITAL", "ALKEM",
-        "AMBER", "AMBUJACEM", "ANGELONE", "APOLLOHOSP", "ASHOKLEY",
-        "ASIANPAINT", "ASTRAL", "AUROPHARMA", "DMART", "AXISBANK",
-        "BSE", "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BAJAJHLDNG",
-        "BANDHANBNK", "BANKBARODA", "BANKINDIA", "BDL", "BEL",
-        "BHARATFORG", "BHEL", "BPCL", "BHARTIARTL", "BIOCON",
-        "BLUESTARCO", "BOSCHLTD", "BRITANNIA", "CGPOWER", "CANBK",
-        "CDSL", "CHOLAFIN", "CIPLA", "COALINDIA", "COCHINSHIP",
-        "COFORGE", "COLPAL", "CAMS", "CONCOR", "CROMPTON", "CUMMINSIND",
-        "DLF", "DABUR", "DALBHARAT", "DELHIVERY", "DIVISLAB", "DIXON",
-        "DRREDDY", "ETERNAL", "EICHERMOT", "EXIDEIND", "FORCEMOT",
-        "NYKAA", "FORTIS", "GAIL", "GMRAIRPORT", "GLENMARK",
-        "GODFRYPHLP", "GODREJCP", "GODREJPROP", "GRASIM", "HCLTECH",
-        "HDFCAMC", "HDFCBANK", "HDFCLIFE", "HAVELLS", "HEROMOTOCO",
-        "HINDALCO", "HAL", "HINDPETRO", "HINDUNILVR", "HINDZINC",
-        "POWERINDIA", "HYUNDAI", "ICICIBANK", "ICICIGI", "ICICIPRULI",
-        "IDFCFIRSTB", "ITC", "INDIANB", "IEX", "IOC", "IRFC", "IREDA",
-        "INDUSTOWER", "INDUSINDBK", "NAUKRI", "INFY", "INOXWIND",
-        "INDIGO", "JINDALSTEL", "JSWENERGY", "JSWSTEEL", "JIOFIN",
-        "JUBLFOOD", "KEI", "KPITTECH", "KALYANKJIL", "KAYNES",
-        "KFINTECH", "KOTAKBANK", "LTF", "LICHSGFIN", "LTM", "LT",
-        "LAURUSLABS", "LICI", "LODHA", "LUPIN", "M&M", "MANAPPURAM",
-        "MANKIND", "MARICO", "MARUTI", "MFSL", "MAXHEALTH", "MAZDOCK",
-        "MOTILALOFS", "MPHASIS", "MCX", "MUTHOOTFIN", "NBCC", "NHPC",
-        "NMDC", "NTPC", "NATIONALUM", "NESTLEIND", "NAM-INDIA", "NUVAMA",
-        "OBEROIRLTY", "ONGC", "OIL", "PAYTM", "OFSS", "POLICYBZR",
-        "PGEL", "PIIND", "PNBHOUSING", "PAGEIND", "PATANJALI",
-        "PERSISTENT", "PETRONET", "PIDILITIND", "POLYCAB", "PFC",
-        "POWERGRID", "PREMIERENE", "PRESTIGE", "PNB", "RBLBANK",
-        "RECLTD", "RVNL", "RELIANCE", "SBICARD", "SBILIFE",
-        "SHREECEM", "SRF", "MOTHERSON", "SHRIRAMFIN", "SIEMENS",
-        "SOLARINDS", "SONACOMS", "SBIN", "SAIL", "SUNPHARMA",
-        "SUPREMEIND", "SUZLON", "SWIGGY", "TATACONSUM", "TVSMOTOR",
-        "TCS", "TATAELXSI", "TMPV", "TATAPOWER", "TATASTEEL", "TECHM",
-        "FEDERALBNK", "INDHOTEL", "PHOENIXLTD", "TITAN", "TORNTPHARM",
-        "TRENT", "TIINDIA", "UNOMINDA", "UPL", "ULTRACEMCO", "UNIONBANK",
-        "UNITDSPR", "VBL", "VEDL", "VMM", "IDEA", "VOLTAS",
-        "WAAREEENER", "WIPRO", "YESBANK", "ZYDUSLIFE",
-    ]
     choice = input("Symbols (comma-separated) or press Enter for default list: ").strip()
-    syms = [s.strip().upper() for s in choice.split(",") if s.strip()] if choice else DEFAULT
+    syms = [s.strip().upper() for s in choice.split(",") if s.strip()] if choice else RANKER_SYMBOLS
     run(syms)
 
-def get_top_stocks(symbols: list = None, top_n: int = 10) -> list[dict]:
-    """Run ranker and return top_n stocks as list of dicts."""
+def get_top_stocks(symbols: list = None, top_n: int = 10, quick: bool = False) -> list[dict]:
+    """
+    Run ranker and return top_n stocks as list of dicts.
+    
+    Args:
+        symbols: Custom symbol list. Defaults to RANKER_SYMBOLS or QUICK_RANK_SYMBOLS.
+        top_n: Number of top stocks to return.
+        quick: If True, uses the smaller QUICK_RANK_SYMBOLS list (~50 stocks, ~2 min).
+               If False, uses the full RANKER_SYMBOLS list (~200 stocks, ~10 min).
+    """
     if symbols is None:
-        from data import STOCKS
-        symbols = STOCKS
+        symbols = QUICK_RANK_SYMBOLS if quick else RANKER_SYMBOLS
     df = run(symbols)
     if df is None or df.empty:
         return []
