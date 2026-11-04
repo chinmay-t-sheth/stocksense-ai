@@ -1,4 +1,5 @@
 import os
+import uuid
 from celery import Celery
 from celery.schedules import crontab
 from dotenv import load_dotenv
@@ -60,28 +61,45 @@ def run_daily_rank_task(self):
     Stores results in Postgres stock_rankings table.
     Scheduled at 9:30 AM IST daily.
     """
+    lock = None
     try:
+        try:
+            import redis
+            lock = redis.from_url(REDIS_URL).lock(
+                "stocksense:lock:daily-rank", timeout=60 * 60, blocking_timeout=0
+            )
+            if not lock.acquire(blocking=False):
+                return {"status": "already_running"}
+        except Exception as lock_error:
+            print(f"[celery] Distributed lock unavailable: {lock_error}")
+            lock = None
         print("[celery] Starting daily rank task...")
         from ranker import run, RANKER_SYMBOLS
-        from database import SessionLocal, StockRanking
-        from datetime import date
+        from database import SessionLocal, StockRanking, RankingRun
+        from datetime import date, datetime
 
         df = run(RANKER_SYMBOLS)
         if df is None or df.empty:
             print("[celery] Ranker returned no results")
             return {"status": "no_results"}
 
-        today = str(date.today())
+        today = date.today()
+        as_of = df["data_as_of"].dropna().min() if "data_as_of" in df else today
+        if not isinstance(as_of, date):
+            as_of = date.fromisoformat(str(as_of))
         db = SessionLocal()
-
-        # Clear today's existing rankings
-        db.query(StockRanking).filter(
-            StockRanking.run_date == today
-        ).delete()
+        run_id = str(uuid.uuid4())
+        run_record = RankingRun(
+            run_id=run_id, run_date=today, as_of_date=as_of,
+            status="running", algorithm_version="2.1",
+            universe_size=len(RANKER_SYMBOLS),
+        )
+        db.add(run_record)
 
         # Insert new rankings
         for _, row in df.iterrows():
             entry = StockRanking(
+                run_id=run_id,
                 symbol=str(row.get('symbol', '')),
                 rank=int(row.get('Rank', 0)),
                 combined_score=float(row.get('combined_score', 0)),
@@ -103,14 +121,29 @@ def run_daily_rank_task(self):
             )
             db.add(entry)
 
+        run_record.status = "complete"
+        run_record.result_count = len(df)
+        run_record.failure_count = max(0, len(RANKER_SYMBOLS) - len(df))
+        run_record.completed_at = datetime.utcnow()
         db.commit()
         db.close()
         print(f"[celery] Ranked {len(df)} stocks, stored in Postgres")
         return {"status": "success", "stocks_ranked": len(df), "date": today}
 
     except Exception as e:
+        try:
+            db.rollback()
+            db.close()
+        except Exception:
+            pass
         print(f"[celery] Rank task failed: {e}")
         raise self.retry(exc=e)
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
     
 celery_app.conf.beat_schedule = {
     "rebuild-index-every-24h": {
@@ -119,6 +152,6 @@ celery_app.conf.beat_schedule = {
     },
     "daily-stock-ranking": {
         "task": "tasks.run_daily_rank_task",
-        "schedule": crontab(hour=4, minute=0),  # 9:30 AM IST = 4:00 AM UTC
+        "schedule": crontab(hour=9, minute=30),
     },
 }

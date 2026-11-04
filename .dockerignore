@@ -1,0 +1,12 @@
+.env
+.git
+.gitignore
+venv
+__pycache__
+.pytest_cache
+chroma_db
+*.pyc
+*.pyo
+*.egg-info
+ranker_*.csv
+.DS_Store

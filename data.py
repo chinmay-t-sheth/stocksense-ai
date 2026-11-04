@@ -8,7 +8,21 @@ import json
 import re
 import asyncio
 import httpx
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+
+def with_provenance(data: dict, source: str, stale: bool = False,
+                    fetched_at: datetime = None) -> dict:
+    """Attach uniform source and freshness metadata without mutating input."""
+    timestamp = fetched_at or datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return {
+        **data,
+        "source": source,
+        "stale": stale,
+        "fetched_at": timestamp.astimezone(timezone.utc).isoformat(),
+    }
 
 def _load_snapshot() -> dict:
     """Load pre-built snapshot if available (used in cloud deployment)."""
@@ -19,6 +33,15 @@ def _load_snapshot() -> dict:
     return {}
 
 _SNAPSHOT = _load_snapshot()
+
+
+def get_snapshot_data(symbol: str, reason: str = "live data unavailable") -> dict | None:
+    record = _SNAPSHOT.get(symbol)
+    if record is None:
+        return None
+    result = with_provenance(record, source="snapshot", stale=True)
+    result["fallback_reason"] = reason
+    return result
 STOCKS = [
     # Large cap — Nifty 50 core
     "RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK",
@@ -57,7 +80,7 @@ def get_yfinance_data(symbol: str) -> dict:
     try:
         ticker = yf.Ticker(f"{symbol}.NS")
         info = ticker.info
-        return {
+        return with_provenance({
             "symbol": symbol,
             "name": info.get("longName", ""),
             "sector": info.get("sector", ""),
@@ -72,7 +95,7 @@ def get_yfinance_data(symbol: str) -> dict:
             "52w_high": info.get("fiftyTwoWeekHigh"),
             "52w_low": info.get("fiftyTwoWeekLow"),
             "summary": info.get("longBusinessSummary", "")[:500]
-        }
+        }, source="yfinance", stale=False)
     except Exception as e:
         return {"symbol": symbol, "error": str(e)}
 
@@ -81,6 +104,7 @@ async def get_screener_data_async(symbol: str, client: httpx.AsyncClient) -> dic
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
         res = await client.get(url, headers=headers, timeout=10)
+        res.raise_for_status()
         soup = BeautifulSoup(res.text, "html.parser")
         ratios = {}
         for li in soup.select("#top-ratios li"):
@@ -101,7 +125,8 @@ async def get_stock_data_async(symbol: str, client: httpx.AsyncClient) -> dict:
 
 async def fetch_multiple_async(symbols: list[str]) -> dict:
     """Fetch all symbols in parallel — core performance upgrade."""
-    async with httpx.AsyncClient() as client:
+    limits = httpx.Limits(max_connections=10, max_keepalive_connections=5)
+    async with httpx.AsyncClient(limits=limits, timeout=15, follow_redirects=True) as client:
         tasks = [get_stock_data_async(sym, client) for sym in symbols]
         results = await asyncio.gather(*tasks, return_exceptions=True)
     output = {}
@@ -124,19 +149,25 @@ def get_stock_data(symbol: str) -> dict:
         if cached:
             print(f"[data] cache hit for {symbol}")
             db.close()
-            return cached.data
+            result = dict(cached.data or {})
+            result.setdefault("source", "postgres_cache")
+            result.setdefault("stale", False)
+            result.setdefault(
+                "fetched_at",
+                cached.fetched_at.replace(tzinfo=timezone.utc).isoformat()
+                if cached.fetched_at else datetime.now(timezone.utc).isoformat(),
+            )
+            result["cached"] = True
+            return result
         db.close()
     except Exception:
         pass
 
-    # Snapshot fallback (cloud deployment — yfinance rate limited)
-    if symbol in _SNAPSHOT:
-        print(f"[data] snapshot hit for {symbol}")
-        return _SNAPSHOT[symbol]
-
-    # Live fetch
+    # Prefer live data. The bundled snapshot is only a labelled stale fallback.
     try:
         result = asyncio.run(fetch_multiple_async([symbol]))[symbol]
+        if result.get("error") or result.get("current_price") is None:
+            raise RuntimeError(result.get("error") or "live response has no current price")
         try:
             from database import SessionLocal, StockCache
             db = SessionLocal()
@@ -159,6 +190,9 @@ def get_stock_data(symbol: str) -> dict:
         return result
     except Exception as e:
         print(f"[data] live fetch failed: {e}")
+        if symbol in _SNAPSHOT:
+            print(f"[data] stale snapshot fallback for {symbol}")
+            return get_snapshot_data(symbol, str(e))
         return {"symbol": symbol, "error": str(e)}
 
 if __name__ == "__main__":

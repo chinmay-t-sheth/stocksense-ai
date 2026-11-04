@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
 def stream_answer(prompt: str, history: list = []):
     """Yields tokens from Groq as they arrive."""
@@ -25,10 +26,13 @@ def stream_answer(prompt: str, history: list = []):
     messages.append({"role": "user", "content": prompt})
 
     stream = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        max_tokens=512,
+        model=GROQ_MODEL,
+        max_completion_tokens=1200,
+        reasoning_effort="low",
+        include_reasoning=False,
         messages=messages,
-        stream=True
+        stream=True,
+        timeout=45,
     )
 
     for chunk in stream:

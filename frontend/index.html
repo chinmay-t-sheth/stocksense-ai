@@ -125,6 +125,8 @@
     let currentSymbol = 'TCS';
     let currentPeriod = '3mo';
     let chartInstance = null;
+    let activeController = null;
+    const sessionId = crypto.randomUUID();
 
     // Load initial chart
     loadChart('TCS', document.querySelector('.stock-selector .active'));
@@ -144,6 +146,7 @@
     }
 
     function clearChat() {
+      if (activeController) activeController.abort();
       history = [];
       const chat = document.getElementById('chat');
       chat.innerHTML = `<div class="msg bot"><div class="bubble">Chat cleared. Ask me anything about NSE stocks.</div></div>`;
@@ -166,7 +169,7 @@
         const res = await fetch(`/stocks/${symbol}/history?period=${currentPeriod}`);
         const data = await res.json();
 
-        if (data.error) {
+        if (!res.ok) {
           document.getElementById('chart-loading').textContent = 'No data available';
           return;
         }
@@ -256,16 +259,23 @@
       bubble.innerHTML = '<span class="thinking">▋</span>';
 
       try {
+        activeController = new AbortController();
         const res = await fetch('/query/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query, history })
+          body: JSON.stringify({ query, history, session_id: sessionId }),
+          signal: activeController.signal
         });
+        if (!res.ok) {
+          const error = await res.json().catch(() => ({}));
+          throw new Error(error.detail || `Request failed (${res.status})`);
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
         let fullText = '';
+        let eventType = '';
 
         while (true) {
           const { done, value } = await reader.read();
@@ -276,14 +286,18 @@
           buffer = lines.pop();
 
           for (const line of lines) {
-            if (line.startsWith('event: token')) continue;
-            if (line.startsWith('event: done')) continue;
-            if (line.startsWith('event: error')) continue;
+            if (line.startsWith('event: ')) {
+              eventType = line.slice(7).trim();
+              continue;
+            }
 
             if (line.startsWith('data: ')) {
               const data = line.slice(6);
               try {
                 const parsed = JSON.parse(data);
+                if (eventType === 'error') {
+                  throw new Error(parsed.detail || 'Query service unavailable');
+                }
                 if (parsed.t !== undefined) {
                   fullText += parsed.t.replace(/\\n/g, '\n');
                   bubble.innerHTML = fullText
@@ -304,24 +318,32 @@
                   `;
                 }
               } catch(e) {
-                // skip
+                if (eventType === 'error') throw e;
               }
             }
           }
         }
       } catch (e) {
-        bubble.innerHTML = 'Connection error. Is the server running?';
+        bubble.textContent = e.name === 'AbortError' ? 'Request cancelled.' : e.message;
+      } finally {
+        activeController = null;
       }
 
       btn.disabled = false;
       input.focus();
     }
 
-    function appendMsg(role, html) {
+    function appendMsg(role, text) {
       const chat = document.getElementById('chat');
       const div = document.createElement('div');
       div.className = `msg ${role}`;
-      div.innerHTML = `<div class="bubble">${html}</div><div class="meta"></div>`;
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = text;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      div.appendChild(bubble);
+      div.appendChild(meta);
       chat.appendChild(div);
       chat.scrollTop = chat.scrollHeight;
       return div;

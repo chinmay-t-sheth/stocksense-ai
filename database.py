@@ -1,10 +1,11 @@
 import os
-from sqlalchemy import create_engine, Column, Integer, String, Float, Text, DateTime, JSON, Boolean
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import (create_engine, Column, Integer, String, Float, Text,
+                        DateTime, JSON, Boolean, Date, ForeignKey,
+                        UniqueConstraint, text)
+from sqlalchemy.orm import sessionmaker, declarative_base, relationship
 from sqlalchemy.sql import func
 from dotenv import load_dotenv
-from sqlalchemy import Date
+from datetime import datetime, timedelta
 
 load_dotenv()
 
@@ -14,9 +15,10 @@ Base = declarative_base()
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
-    username = Column(String(50), unique=True, index=True)
-    password_hash = Column(String(256))
-    is_active = Column(Boolean, default=True)
+    username = Column(String(50), unique=True, index=True, nullable=False)
+    password_hash = Column(String(256), nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    is_admin = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, server_default=func.now())
 
 class QueryLog(Base):
@@ -42,6 +44,7 @@ class StockCache(Base):
 class StockRanking(Base):
     __tablename__ = "stock_rankings"
     id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(String(36), ForeignKey("ranking_runs.run_id"), nullable=False, index=True)
     symbol = Column(String(20), index=True)
     rank = Column(Integer)
     combined_score = Column(Float)
@@ -60,11 +63,28 @@ class StockRanking(Base):
     up_days = Column(Integer)
     down_days = Column(Integer)
     ranked_at = Column(DateTime, server_default=func.now())
-    run_date = Column(String(10), index=True)
+    run_date = Column(Date, index=True, nullable=False)
+    run = relationship("RankingRun", back_populates="rankings")
+    __table_args__ = (UniqueConstraint("run_id", "symbol", name="uq_ranking_run_symbol"),)
+
+
+class RankingRun(Base):
+    __tablename__ = "ranking_runs"
+    run_id = Column(String(36), primary_key=True)
+    run_date = Column(Date, nullable=False, index=True)
+    as_of_date = Column(Date, nullable=True)
+    status = Column(String(20), nullable=False, default="running", index=True)
+    algorithm_version = Column(String(20), nullable=False)
+    universe_size = Column(Integer, default=0)
+    result_count = Column(Integer, default=0)
+    failure_count = Column(Integer, default=0)
+    started_at = Column(DateTime, server_default=func.now(), nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+    rankings = relationship("StockRanking", back_populates="run", cascade="all, delete-orphan")
 
 # Try to connect — graceful degradation if no DB available
 try:
-    engine = create_engine(DATABASE_URL, pool_size=10, max_overflow=20)
+    engine = create_engine(DATABASE_URL, pool_size=10, max_overflow=20, pool_pre_ping=True)
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     DB_AVAILABLE = True
 except Exception as e:
@@ -78,8 +98,28 @@ def create_tables():
         return
     Base.metadata.create_all(bind=engine)
 
+
+_health = {"checked_at": None, "available": False}
+
+
+def database_available(max_age_seconds: int = 5) -> bool:
+    if not DB_AVAILABLE or engine is None:
+        return False
+    now = datetime.utcnow()
+    checked = _health["checked_at"]
+    if checked and now - checked < timedelta(seconds=max_age_seconds):
+        return bool(_health["available"])
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        available = True
+    except Exception:
+        available = False
+    _health.update(checked_at=now, available=available)
+    return available
+
 def get_db():
-    if not DB_AVAILABLE or SessionLocal is None:
+    if SessionLocal is None or not database_available():
         yield None
         return
     db = SessionLocal()

@@ -32,6 +32,7 @@ services:
     command: celery -A tasks worker --loglevel=info
     environment:
       - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
       - DATABASE_URL=postgresql://stocksense:stocksense@postgres:5432/stocksense
       - REDIS_URL=redis://redis:6379/0
     depends_on:
@@ -42,20 +43,48 @@ services:
     volumes:
       - ./chroma_db:/app/chroma_db
 
+  celery_beat:
+    build: .
+    command: celery -A tasks beat --loglevel=info
+    environment:
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
+      - DATABASE_URL=postgresql://stocksense:stocksense@postgres:5432/stocksense
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  migrate:
+    build: .
+    command: alembic upgrade head
+    environment:
+      - DATABASE_URL=postgresql://stocksense:stocksense@postgres:5432/stocksense
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   app:
     build: .
     ports:
       - "7860:7860"
     environment:
       - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
       - DATABASE_URL=postgresql://stocksense:stocksense@postgres:5432/stocksense
       - REDIS_URL=redis://redis:6379/0
       - PORT=7860
+      - SECRET_KEY=${SECRET_KEY}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     volumes:
       - ./chroma_db:/app/chroma_db
 

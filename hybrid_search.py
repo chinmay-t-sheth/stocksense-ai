@@ -2,12 +2,12 @@ import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 from rank_bm25 import BM25Okapi
-from rag import retrieve, collection
 import numpy as np
 
 def get_all_chunks() -> tuple[list[str], list[str]]:
     """Pull all documents from ChromaDB."""
-    result = collection.get()
+    from rag import get_collection
+    result = get_collection().get()
     return result["ids"], result["documents"]
 
 def bm25_search(query: str, documents: list[str], top_k: int = 10) -> list[tuple[int, float]]:
@@ -31,9 +31,10 @@ def hybrid_retrieve(query: str, n_results: int = 5, alpha: float = 0.5) -> list[
         return []
 
     # Semantic scores from ChromaDB
-    from rag import EMBED_MODEL
-    query_embedding = EMBED_MODEL.encode([query]).tolist()
-    semantic_results = collection.query(
+    from rag import get_embed_model
+    query_embedding = get_embed_model().encode([query]).tolist()
+    from rag import get_collection
+    semantic_results = get_collection().query(
         query_embeddings=query_embedding,
         n_results=min(20, len(documents))
     )
@@ -42,6 +43,7 @@ def hybrid_retrieve(query: str, n_results: int = 5, alpha: float = 0.5) -> list[
 
     # Normalize semantic scores (distance → similarity, 0-1)
     max_dist = max(semantic_distances) if semantic_distances else 1
+    max_dist = max(max_dist, 1e-12)
     semantic_scores = {
         sid: 1 - (dist / max_dist)
         for sid, dist in zip(semantic_ids, semantic_distances)

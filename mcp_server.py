@@ -7,7 +7,7 @@ mcp = FastMCP("StockSense AI")
 @mcp.tool()
 def get_stock_info(symbol: str) -> dict:
     """
-    Get live fundamental data for an NSE-listed stock.
+    Get fundamental data for an NSE-listed stock, including source and freshness.
     Returns price, PE, PB, ROE, sector, and Screener ratios.
     symbol: NSE ticker e.g. TCS, RELIANCE, INFY
     """

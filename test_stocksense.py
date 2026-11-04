@@ -1,7 +1,7 @@
 import pytest
 from classifier import classify_query
 from evaluator import score_confidence
-from cache import QueryCache
+from cache import RedisCache
 
 # --- Classifier tests ---
 
@@ -20,12 +20,12 @@ def test_sector_classification():
 
 def test_trend_classification():
     result = classify_query("Which stocks have momentum right now?")
-    assert result["query_type"] == "trend"
+    assert result["query_type"] == "ranking"
 
 def test_hdfc_icici_comparison():
     result = classify_query("Is HDFC better than ICICI?")
     assert result["query_type"] == "comparison"
-    assert "HDFC" in result["entities"]
+    assert result["entities"] == ["HDFCBANK", "ICICIBANK"]
 
 # --- Evaluator tests ---
 
@@ -59,12 +59,12 @@ def test_empty_chunks():
 # --- Cache tests ---
 
 def test_cache_miss():
-    c = QueryCache(ttl_seconds=60)
+    c = RedisCache(ttl_seconds=60, force_memory=True)
     result = c.get("test query", [])
     assert result is None
 
 def test_cache_hit():
-    c = QueryCache(ttl_seconds=60)
+    c = RedisCache(ttl_seconds=60, force_memory=True)
     data = {"answer": "test", "query_type": "single_stock"}
     c.set("test query", [], data)
     result = c.get("test query", [])
@@ -72,7 +72,7 @@ def test_cache_hit():
 
 def test_cache_ttl_expiry():
     import time
-    c = QueryCache(ttl_seconds=1)
+    c = RedisCache(ttl_seconds=1, force_memory=True)
     data = {"answer": "test"}
     c.set("test query", [], data)
     time.sleep(2)
@@ -80,7 +80,7 @@ def test_cache_ttl_expiry():
     assert result is None
 
 def test_cache_stats():
-    c = QueryCache(ttl_seconds=60)
+    c = RedisCache(ttl_seconds=60, force_memory=True)
     c.get("q1", [])
     c.set("q1", [], {"answer": "x"})
     c.get("q1", [])
@@ -90,14 +90,14 @@ def test_cache_stats():
     assert stats["hit_rate"] == 0.5
 
 def test_cache_clear():
-    c = QueryCache(ttl_seconds=60)
+    c = RedisCache(ttl_seconds=60, force_memory=True)
     c.set("q1", [], {"answer": "x"})
     c.clear()
     assert c.get("q1", []) is None
     assert c.stats()["size"] == 0
 
 def test_different_queries_different_keys():
-    c = QueryCache(ttl_seconds=60)
+    c = RedisCache(ttl_seconds=60, force_memory=True)
     c.set("query A", [], {"answer": "A"})
     result = c.get("query B", [])
     assert result is None

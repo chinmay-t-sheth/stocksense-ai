@@ -9,7 +9,7 @@ pinned: false
 
 # StockSense AI
 
-Production-grade AI stock research agent for NSE-listed Indian equities. Ask questions in natural language — get grounded answers with live market data, confidence scoring, and streaming responses.
+AI-assisted stock research service for NSE-listed Indian equities. Ask questions in natural language and receive source-aware answers, historical intraday rankings, and streaming responses. It is a research tool, not a broker, execution system, or validated trading signal.
 
 ## Live Demo
 
@@ -43,7 +43,7 @@ User Query
 │  │ Planner  │→ │ Fetcher  │→ │Retriever │→ │Answerer│  │
 │  │          │  │          │  │          │  │        │  │
 │  │Classify  │  │yfinance  │  │BM25 +    │  │Groq    │  │
-│  │query     │  │Screener  │  │Semantic  │  │Llama   │  │
+│  │query     │  │Screener  │  │Semantic  │  │Groq    │  │
 │  │type +    │  │Postgres  │  │Hybrid    │  │3.3 70B │  │
 │  │entities  │  │cache     │  │+Reranking│  │        │  │
 │  │          │  │or ranking│  │          │  │        │  │
@@ -73,11 +73,11 @@ User Query
 2. **main.py** checks rate limit → checks Redis cache → calls `run_query()` in thread pool
 3. **agent.py Node 1 (Planner)** → `classifier.py` → returns `query_type` and `entities`
 4. **agent.py Node 2 (Fetcher)**:
-   - If `ranking` → `ranker.py` reads today's rankings from Postgres `stock_rankings`
+   - If `ranking` → `ranker.py` reads the latest complete run from PostgreSQL and reports its age
    - If stock query → `data.py` checks Postgres `stock_cache` → yfinance + Screener.in
 5. **agent.py Node 3 (Retriever)** → `rag.py` → `hybrid_search.py` (BM25 + semantic) → `reranker.py` (cross-encoder) → top 5 chunks
-6. **agent.py Node 4 (Answerer)** → builds context from chunks + fetched data + history → Groq Llama 3.3 70B → complete answer → `evaluator.py` scores it
-7. **main.py** receives complete answer → streams character by character via SSE
+6. **agent.py Node 4 (Answerer)** → builds context from chunks + fetched data + history → configured Groq model → `evaluator.py` scores it
+7. **main.py** forwards actual Groq deltas through SSE; cache/log writes happen after the terminal event
 8. **main.py** logs to Postgres `query_log` → stores in Redis cache
 9. **Browser** renders tokens progressively → shows confidence badge → stores history
 
@@ -86,17 +86,17 @@ User Query
 | Layer | Technology | Role |
 |---|---|---|
 | Agent orchestration | LangGraph | 4-node stateful graph with typed state |
-| LLM | Groq — Llama 3.3 70B | Answer generation |
-| Streaming | SSE (character-by-character) | Progressive token rendering |
+| LLM | Groq — configurable with `GROQ_MODEL` | Answer generation; default `openai/gpt-oss-20b` |
+| Streaming | SSE provider deltas | Real upstream streaming with terminal evaluation metadata |
 | Embeddings | HuggingFace sentence-transformers | all-MiniLM-L6-v2, local, free |
 | Vector store | ChromaDB | 200 chunks, cosine similarity |
 | Keyword search | BM25 (rank-bm25) | Exact financial term matching |
 | Re-ranking | CrossEncoder ms-marco-MiniLM-L-6-v2 | Retrieve-then-rerank pattern |
 | Query cache | Redis + memory fallback | 5-min TTL, zero repeat API cost |
-| Stock cache | PostgreSQL JSONB | 1-hour TTL, reduces yfinance calls |
+| Stock cache | PostgreSQL JSON | 1-hour TTL, reduces provider calls |
 | Query logging | PostgreSQL | Latency, confidence, type per query |
 | Rankings | PostgreSQL stock_rankings | Two-pass intraday ranker results |
-| Auth | JWT (python-jose) | Stateless, 24-hour token expiry |
+| Auth | JWT + bcrypt | Stateless 24-hour tokens; administrator claims protect mutation endpoints |
 | Rate limiting | slowapi + Redis/memory | 20 req/min per IP |
 | Background jobs | Celery + Redis broker | Scheduled daily ranking + index rebuild |
 | Migrations | Alembic | Schema versioned like code |
@@ -124,7 +124,7 @@ User Query
 - **Two-pass intraday ranker** — Pass 1: magnitude (snap-to-EOD % moves, 2%/3% thresholds) + Pass 2: trend persistence (R² regression + Heikin Ashi consistency)
 - **Celery scheduled** — runs daily at 9:30 AM IST, stores in Postgres
 - **Agent integrated** — "which stocks have momentum?" → reads from Postgres instantly
-- **REST endpoint** — `GET /stocks/rank` returns today's rankings
+- **REST endpoint** — `GET /stocks/rank` returns one complete run with run ID, as-of date, and stale flag
 
 ### Backend Layer
 - **Async FastAPI** — all endpoints async, blocking calls in `asyncio.to_thread`
@@ -139,12 +139,12 @@ User Query
 ### Data Layer
 - **Two sources** — yfinance (raw financials) + Screener.in (Indian market ratios)
 - **Async parallel fetch** — all stocks fetched concurrently via `asyncio.gather`
-- **Three-tier fallback** — Postgres cache → JSON snapshot → live yfinance
+- **Source-aware fallback** — fresh PostgreSQL cache → live providers → explicitly stale JSON snapshot
 - **50 NSE stocks** — IT, Banking, Pharma, Auto, FMCG, Energy, Finance
 
 ### Frontend
 - **Price charts** — 1M/3M/6M/1Y OHLCV via Chart.js, auto-switches on stock query
-- **Dark theme chat** — streaming character rendering, confidence badges, query type labels
+- **Dark theme chat** — provider-delta rendering, confidence badges, query type labels
 - **Conversation history** — maintained in JS, sent with every request for multi-turn
 
 ## Quick Start
@@ -233,7 +233,7 @@ Works without PostgreSQL/Redis. Core AI features fully functional.
 | Method | Endpoint | Description |
 |---|---|---|
 | POST | `/query` | Non-streaming, Redis cached, logged to Postgres |
-| POST | `/query/stream` | SSE streaming, full agent pipeline |
+| POST | `/query/stream` | Real provider-delta SSE, cached and logged after completion |
 
 ### Stocks
 | Method | Endpoint | Description |
@@ -246,10 +246,10 @@ Works without PostgreSQL/Redis. Core AI features fully functional.
 ### Admin
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | `/admin/rebuild-index` | Queue Celery ChromaDB rebuild |
-| POST | `/admin/warm-cache` | Queue Celery stock cache warm |
-| POST | `/admin/run-ranker` | Queue Celery intraday ranking |
-| GET | `/admin/task/{task_id}` | Check Celery task status |
+| POST | `/admin/rebuild-index` | Admin JWT required; queue ChromaDB rebuild |
+| POST | `/admin/warm-cache` | Admin JWT required; queue stock cache warm |
+| POST | `/admin/run-ranker` | Admin JWT required; queue intraday ranking |
+| GET | `/admin/task/{task_id}` | Admin JWT required; check task status |
 
 ### Observability
 | Method | Endpoint | Description |
@@ -306,7 +306,7 @@ CREATE TABLE query_log (
 
 CREATE TABLE stock_cache (
     symbol VARCHAR(20) PRIMARY KEY,
-    data JSONB,
+    data JSON,
     fetched_at TIMESTAMP,
     expires_at TIMESTAMP
 );
@@ -362,21 +362,16 @@ Combined = 50% MagNorm + 50% TrendNorm (both normalized 0-100)
 | Job | Schedule | What It Does |
 |-----|----------|-------------|
 | `rebuild_index_task` | 2:00 AM IST | Re-fetches 50 stocks, re-embeds 200 chunks |
-| `run_daily_rank_task` | 9:30 AM IST | Two-pass rank of 50 stocks, stores in Postgres |
+| `run_daily_rank_task` | 9:30 AM IST | Two-pass rank of the 208-symbol universe, stores one atomic ranking run |
 | `warm_stock_cache_task` | Manual trigger | Pre-fetches all 50 stocks into Postgres cache |
 
 ## Tests
 
 ```bash
-pytest test_stocksense.py -v
-# 14 passed in <1s
+pytest -q
 ```
 
-| Section | Tests | What's Verified |
-|---------|-------|-----------------|
-| Classifier | 5 | All 5 query types, entity extraction, priority order |
-| Evaluator | 3 | Good answer scores high, weak answer penalized, empty chunks |
-| Cache | 6 | Hit, miss, TTL expiry, stats, clear, key isolation |
+The suite covers classification, alias canonicalization, cache isolation and expiry, authentication, authorization, API status contracts, true streaming, data provenance and fallback, migrations/models, ranking math and run selection, scheduling, Docker exclusions, and frontend injection prevention.
 
 ## File Structure
 
@@ -390,16 +385,18 @@ stocksense-ai/
 ├── evaluator.py             # Confidence: grounding + coverage + hallucination
 ├── ranker.py                # Two-pass intraday ranker + Postgres read/write
 ├── mcp_server.py            # FastMCP — 3 tools for Claude
-├── streamer.py              # Groq SSE streaming (available, not in current flow)
+├── streamer.py              # Standalone Groq streaming helper
 ├── hybrid_search.py         # BM25 + semantic fusion, alpha=0.5
 ├── reranker.py              # Cross-encoder re-ranking, lazy loaded
 ├── cache.py                 # Redis TTL cache + in-memory fallback
 ├── database.py              # SQLAlchemy models + graceful degradation
 ├── auth.py                  # JWT — hash, verify, create, decode
 ├── tasks.py                 # Celery tasks + beat schedule
-├── test_stocksense.py       # 14 pytest unit tests
+├── test_stocksense.py       # Original focused unit tests
+├── tests/                   # Reliability, API, security, data, and ranker tests
+├── manage.py                # Explicit administrator bootstrap command
 ├── stock_data_snapshot.json # Pre-built stock data for cloud deployment
-├── docker-compose.yml       # postgres + redis + celery_worker + app
+├── docker-compose.yml       # postgres + redis + migration + worker + beat + app
 ├── Dockerfile               # python:3.10-slim, layer-cached
 ├── alembic.ini              # Migration config
 ├── migrations/              # Schema version history
@@ -419,10 +416,10 @@ stocksense-ai/
 | Embeddings | Local HuggingFace | No API cost, no latency, no external dependency |
 | Retrieval | Hybrid BM25 + semantic | Financial terms need exact matching; concepts need semantic |
 | Re-ranking | Cross-encoder | Higher accuracy; retrieve-then-rerank is production standard |
-| Streaming | SSE character-by-character | Runs full agent first (needed for ranking queries); simpler than Groq direct streaming |
+| Streaming | Provider-delta SSE | Reduces time to first token and supports client disconnect detection |
 | Cache backend | Redis + memory fallback | Distributed in production, degrades to in-memory for demo |
 | Intraday data | Two-pass quantitative | Combines magnitude (how much it moves) with trend quality (how cleanly it trends) |
-| Auth | JWT, optional on most endpoints | Backend complete; frontend runs anonymously for demo simplicity |
+| Auth | JWT for users, admin claims for mutations | Anonymous research remains available; admin/cache/index operations are protected |
 | Degradation | Graceful on all services | Same codebase runs locally with full stack and on HF Spaces without any services |
 
 ## Environment Variables
@@ -430,6 +427,7 @@ stocksense-ai/
 ```bash
 # Required
 GROQ_API_KEY=           # Get free from console.groq.com
+GROQ_MODEL=openai/gpt-oss-20b
 
 # Required for full backend (optional for demo)
 DATABASE_URL=postgresql://stocksense:stocksense@localhost:5432/stocksense
@@ -438,7 +436,16 @@ SECRET_KEY=             # JWT signing secret — change in production
 
 # Optional
 PORT=7860               # Server port (default 7860)
+RUN_STARTUP_RANKER=false # Keep false; use Celery Beat or protected manual trigger
 ```
+
+Create or rotate an administrator explicitly after migrations:
+
+```bash
+python manage.py create-admin your_username
+```
+
+Market records include `source`, `fetched_at`, and `stale`. If live providers fail, bundled snapshot values are returned only as a visibly stale fallback. Ranking results include a run ID and as-of date; a stale historical run is never presented as a fresh run.
 
 ## Supported Stocks — 50 NSE Symbols
 

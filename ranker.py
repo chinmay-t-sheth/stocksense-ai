@@ -138,17 +138,31 @@ def percentile_rank(values: list) -> list:
     indexed.sort(key=lambda x: x[1])
     k = len(indexed)
     ranks = [0.0] * n
-    for r, (idx, _) in enumerate(indexed):
-        ranks[idx] = (r / (k - 1)) * 100.0 if k > 1 else 50.0
+    position = 0
+    while position < k:
+        end = position + 1
+        while end < k and indexed[end][1] == indexed[position][1]:
+            end += 1
+        average_position = (position + end - 1) / 2
+        percentile = (average_position / (k - 1)) * 100.0 if k > 1 else 50.0
+        for tied in range(position, end):
+            ranks[indexed[tied][0]] = percentile
+        position = end
     return ranks
 
 
 def normalize_0_100(values: list) -> list:
     """Normalize a list of numbers to [0, 100]."""
-    mn, mx = min(values), max(values)
+    valid = [v for v in values if v is not None and not (isinstance(v, float) and np.isnan(v))]
+    if not valid:
+        return [None] * len(values)
+    mn, mx = min(valid), max(valid)
     if mx == mn:
-        return [50.0] * len(values)
-    return [(v - mn) / (mx - mn) * 100.0 for v in values]
+        return [50.0 if v is not None and not (isinstance(v, float) and np.isnan(v)) else None
+                for v in values]
+    return [((v - mn) / (mx - mn) * 100.0)
+            if v is not None and not (isinstance(v, float) and np.isnan(v)) else None
+            for v in values]
 
 
 # ---------------------------------------------------------------------------
@@ -507,7 +521,14 @@ def analyze_symbol_full(symbol: str) -> dict:
     if mag_result is None and trend_result is None:
         return None
 
-    result = {'symbol': symbol.replace('.NS', '').replace('.BO', '')}
+    idx = data.index
+    idx_ist = idx.tz_localize('UTC').tz_convert('Asia/Kolkata') if idx.tz is None else idx.tz_convert('Asia/Kolkata')
+    counts = pd.Series(idx_ist.date).value_counts()
+    complete_dates = sorted(day for day, count in counts.items() if count >= MIN_BARS_PER_DAY)
+    result = {
+        'symbol': symbol.replace('.NS', '').replace('.BO', ''),
+        'data_as_of': complete_dates[-1] if complete_dates else None,
+    }
 
     if mag_result:
         result.update({f'mag_{k}': v for k, v in mag_result.items()})
@@ -530,7 +551,7 @@ def analyze_symbol_full(symbol: str) -> dict:
     return result
 
 
-def run(symbols: list) -> pd.DataFrame:
+def run(symbols: list, export_path: str = None) -> pd.DataFrame:
     results = []
     print(f"\n{'='*110}")
     print(f"TWO-PASS RANKER: Magnitude + Trend-Persistence ({INTERVAL}, {LOOKBACK_DAYS}d)")
@@ -558,6 +579,9 @@ def run(symbols: list) -> pd.DataFrame:
             mag_failures.append(sym)
         if not has_trend:
             trend_failures.append(sym)
+        if not has_mag or not has_trend:
+            print("-- incomplete result (both passes are required)")
+            continue
 
         mag_str = f"Mag:{r.get('mag_mag_bias', 'N/A'):<10}" if has_mag else "Mag:--        "
         trend_str = f"Trend:{r.get('trend_direction', 'N/A'):<5}" if has_trend else "Trend:--  "
@@ -572,7 +596,6 @@ def run(symbols: list) -> pd.DataFrame:
         return None
 
     # ── PASS 1: Magnitude percentile ranking ─────────────────────────────
-    mag_raws = [r.get('mag_score_raw', None) for r in results]
     # Compute magnitude score for each stock
     p2s = [r.get('mag_p_abs2') for r in results]
     p3s = [r.get('mag_p_abs3') for r in results]
@@ -617,8 +640,8 @@ def run(symbols: list) -> pd.DataFrame:
     df = df.sort_values('combined_score', ascending=False).reset_index(drop=True)
     df.insert(0, 'Rank', df.index + 1)
 
-    fn = f"ranker_mag_trend_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
-    df.to_csv(fn, index=False)
+    if export_path:
+        df.to_csv(export_path, index=False)
 
     print("\n" + "=" * 130)
     print("FINAL RANKINGS — 50% Magnitude + 50% Trend-Persistence")
@@ -627,7 +650,7 @@ def run(symbols: list) -> pd.DataFrame:
     display_cols = [
         'Rank', 'symbol', 'combined_score',
         'mag_norm', 'trend_norm',
-        'mag_score', 'mag_bias', 'mag_p_abs2', 'mag_p_abs3', 'mag_mean_abs',
+        'mag_score', 'mag_mag_bias', 'mag_p_abs2', 'mag_p_abs3', 'mag_mean_abs',
         'trend_score', 'trend_direction',
         'r2_percentile', 'ha_percentile',
         'avg_r2', 'avg_ha_score', 'total_days'
@@ -640,7 +663,8 @@ def run(symbols: list) -> pd.DataFrame:
         print(f"\nPass 1 (Magnitude) failures: {len(mag_failures)} — {mag_failures}")
     if trend_failures:
         print(f"Pass 2 (Trend) failures:      {len(trend_failures)} — {trend_failures}")
-    print(f"\nSaved: {fn}")
+    if export_path:
+        print(f"\nSaved: {export_path}")
     return df
 
 
@@ -667,25 +691,28 @@ def get_top_stocks(symbols: list = None, top_n: int = 10, quick: bool = False) -
     return df.head(top_n).to_dict(orient='records')
 
 
-def get_rankings_from_db(db, top_n: int = 20) -> list[dict]:
-    """Fetch today's rankings from Postgres."""
+def get_rankings_from_db(db, top_n: int = 20, target_date=None) -> list[dict]:
+    """Fetch one latest completed ranking run, never a mixture of runs."""
     from datetime import date
-    today = str(date.today())
+    target_date = target_date or date.today()
     try:
-        from database import StockRanking
+        from database import RankingRun, StockRanking
+        run = db.query(RankingRun).filter(
+            RankingRun.status == "complete",
+            RankingRun.run_date <= target_date,
+        ).order_by(RankingRun.run_date.desc(), RankingRun.completed_at.desc()).first()
+        if run is None:
+            return []
         rows = db.query(StockRanking).filter(
-            StockRanking.run_date == today
-        ).order_by(StockRanking.rank).limit(top_n).all()
-
-        if not rows:
-            # fallback — get most recent run
-            rows = db.query(StockRanking).order_by(
-                StockRanking.ranked_at.desc()
-            ).limit(top_n).all()
+            StockRanking.run_id == run.run_id
+        ).order_by(StockRanking.rank).limit(max(1, min(top_n, 200))).all()
 
         return [
             {
                 "rank": r.rank,
+                "run_id": run.run_id,
+                "as_of": str(run.as_of_date or run.run_date),
+                "stale": run.run_date != target_date,
                 "symbol": r.symbol,
                 "combined_score": r.combined_score,
                 "mag_norm": r.mag_norm,

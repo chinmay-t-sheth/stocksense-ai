@@ -9,7 +9,18 @@ from groq import Groq
 import os
 
 load_dotenv()
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+client = None
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+
+
+def get_groq_client():
+    global client
+    if client is None:
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise RuntimeError("GROQ_API_KEY is not configured")
+        client = Groq(api_key=api_key)
+    return client
 
 # --- State ---
 class AgentState(TypedDict):
@@ -116,8 +127,7 @@ def retriever_node(state: AgentState) -> AgentState:
     print(f"[retriever] got {len(chunks)} chunks for: '{query}'")
     return {**state, "retrieved_chunks": chunks}
 
-# --- Node 4: Answerer ---
-def answerer_node(state: AgentState) -> AgentState:
+def build_messages(state: AgentState) -> list[dict]:
     chunks = state["retrieved_chunks"]
     fetched = state.get("fetched_data", {})
     history = state.get("history", [])
@@ -143,7 +153,8 @@ def answerer_node(state: AgentState) -> AgentState:
                 context_parts.append(
                     f"{symbol}: Price ₹{data.get('current_price')}, "
                     f"PE {data.get('pe_ratio')}, ROE {data.get('roe')}, "
-                    f"Sector {data.get('sector')}"
+                    f"Sector {data.get('sector')}, Source {data.get('source', 'unknown')}, "
+                    f"Fetched {data.get('fetched_at', 'unknown')}, Stale {data.get('stale', False)}"
                 )
 
     context = "\n".join(context_parts)
@@ -158,17 +169,23 @@ def answerer_node(state: AgentState) -> AgentState:
             "You MUST answer using the provided ranking data which is based on a two-pass intraday ranker: "
             "(1) MAGNITUDE — how aggressively a stock moves intraday (2%+ and 3%+ daily moves), "
             "(2) TREND-PERSISTENCE — R² trend quality and Heikin-Ashi consistency (how cleanly it trends). "
-            "Combined Score = 50% Magnitude + 50% Trend. Higher score = better for intraday trading. "
+            "Combined Score = 50% Magnitude + 50% Trend. Higher score means stronger historical "
+            "intraday movement and persistence within this candidate universe; it is not a forecast. "
             "Explain WHY each stock ranks well using its magnitude bias (UPWARD/DOWNWARD/BOTH SIDES), "
             "trend direction, R² score, and HA score. "
             "Do NOT use PE ratio, ROE, or other fundamental metrics — this is about intraday price action. "
-            "Keep answers to 5-8 sentences. Be specific, cite the scores."
+            "Keep answers to 5-8 sentences. Be specific, cite the scores and ranking as-of date. "
+            "Do not recommend a trade, predict direction, or imply expected profit."
         )
     else:
         system_content = (
             "You are StockSense AI, a stock research assistant for Indian NSE markets. "
             "Answer using ONLY the provided context. Be specific, cite numbers. "
-            "Keep answers to 3-5 sentences. If context is insufficient, say so clearly."
+            "State when a source is stale or a snapshot. Do not claim a metric is high, low, good, "
+            "bad, or better than peers unless the context contains the relevant benchmark. "
+            "Treat provider debt-to-equity values as raw provider values; do not infer leverage. "
+            "Do not provide investment advice. Keep answers to 3-5 sentences. "
+            "If context is insufficient, say so clearly."
         )
 
     messages = [
@@ -189,22 +206,92 @@ def answerer_node(state: AgentState) -> AgentState:
         "content": f"Context:\n{context}\n\nQuestion: {state['query']}"
     })
 
-    response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        max_tokens=512,
-        messages=messages
+    return messages
+
+
+def stream_llm(messages: list[dict], client=None):
+    """Yield provider deltas as they arrive."""
+    provider = client or get_groq_client()
+    stream = provider.chat.completions.create(
+        model=GROQ_MODEL,
+        max_completion_tokens=1200,
+        reasoning_effort="low",
+        include_reasoning=False,
+        messages=messages,
+        stream=True,
+        timeout=45,
+    )
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content
+        if delta:
+            yield delta
+
+
+# --- Node 4: Answerer ---
+def answerer_node(state: AgentState) -> AgentState:
+    messages = build_messages(state)
+    response = get_groq_client().chat.completions.create(
+        model=GROQ_MODEL,
+        max_completion_tokens=1200,
+        reasoning_effort="low",
+        include_reasoning=False,
+        messages=messages,
+        timeout=45,
     )
 
     answer = response.choices[0].message.content
+    if not answer or len(answer.strip()) < 30 or getattr(response.choices[0], "finish_reason", None) == "length":
+        raise RuntimeError("LLM returned an incomplete answer")
     print(f"[answerer] generated answer ({len(answer)} chars)")
 
-    evaluation = score_confidence(answer, chunks)
+    evaluation_context = list(state["retrieved_chunks"])
+    if state.get("fetched_data", {}).get("rankings"):
+        evaluation_context.extend(str(r) for r in state["fetched_data"]["rankings"])
+    evaluation = score_confidence(answer, evaluation_context)
     print(f"[answerer] confidence={evaluation['confidence_label']}")
 
     # Append to history
-    updated_history = history + [{"query": state["query"], "answer": answer}]
+    updated_history = state.get("history", []) + [{"query": state["query"], "answer": answer}]
 
     return {**state, "answer": answer, "evaluation": evaluation, "history": updated_history}
+
+
+def stream_query_events(query: str, history: list = None):
+    """Run planning/retrieval once, then stream actual LLM deltas and a final result."""
+    state = {
+        "query": query,
+        "query_type": "",
+        "entities": [],
+        "fetched_data": {},
+        "retrieved_chunks": [],
+        "answer": "",
+        "evaluation": {},
+        "history": history or [],
+    }
+    state = planner_node(state)
+    state = fetcher_node(state)
+    state = retriever_node(state)
+    pieces = []
+    for delta in stream_llm(build_messages(state)):
+        pieces.append(delta)
+        yield {"type": "token", "text": delta}
+    answer = "".join(pieces)
+    if len(answer.strip()) < 30:
+        raise RuntimeError("LLM returned an incomplete streamed answer")
+    evaluation_context = list(state["retrieved_chunks"])
+    if state.get("fetched_data", {}).get("rankings"):
+        evaluation_context.extend(str(r) for r in state["fetched_data"]["rankings"])
+    evaluation = score_confidence(answer, evaluation_context)
+    updated_history = state["history"] + [{"query": query, "answer": answer}]
+    yield {
+        "type": "done",
+        "result": {
+            "answer": answer,
+            "query_type": state["query_type"],
+            "evaluation": evaluation,
+            "history": updated_history,
+        },
+    }
 
 # --- Build Graph ---
 def build_agent():

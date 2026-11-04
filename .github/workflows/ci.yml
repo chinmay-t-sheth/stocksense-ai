@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: stocksense
+          POSTGRES_PASSWORD: stocksense
+          POSTGRES_DB: stocksense
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U stocksense"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      GROQ_API_KEY: test-key-not-used-by-unit-tests
+      SECRET_KEY: test-secret-that-is-longer-than-thirty-two-bytes
+      DATABASE_URL: postgresql://stocksense:stocksense@localhost:5432/stocksense
+      REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: alembic upgrade head
+      - run: pytest -q
+      - run: python -m compileall -q -x '(^|/)(venv|chroma_db)/' .

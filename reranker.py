@@ -1,16 +1,15 @@
 import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-from sentence_transformers import CrossEncoder
-
 # Lightweight cross-encoder — fast on CPU
 MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 _model = None
 
-def get_model() -> CrossEncoder:
+def get_model():
     global _model
     if _model is None:
         print("[reranker] loading cross-encoder model...")
+        from sentence_transformers import CrossEncoder
         _model = CrossEncoder(MODEL_NAME)
     return _model
 
