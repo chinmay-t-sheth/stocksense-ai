@@ -60,14 +60,10 @@ def is_admin_token(token: str, secret: Optional[str] = None) -> bool:
 def get_current_user(credentials: HTTPAuthorizationCredentials = Security(security)):
     if credentials is None:
         return None
-    try:
-        payload = get_token_payload(credentials.credentials)
-        if not payload:
-            return None
-        username = payload.get("sub")
-        return username
-    except JWTError:
-        return None
+    payload = get_token_payload(credentials.credentials)
+    if not payload or not payload.get("sub"):
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return payload["sub"]
 
 def require_auth(credentials: HTTPAuthorizationCredentials = Security(security)):
     user = get_current_user(credentials)
