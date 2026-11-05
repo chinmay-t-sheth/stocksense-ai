@@ -65,7 +65,7 @@
   <header>
     <h1>📈 StockSense AI</h1>
     <div class="header-right">
-      <span class="status">● Live NSE Data</span>
+      <span class="status">● NSE Stock Research</span>
       <button class="clear-btn" onclick="clearChat()">Clear chat</button>
     </div>
   </header>
@@ -75,7 +75,7 @@
     <div id="chat-panel">
       <div id="chat">
         <div class="msg bot">
-          <div class="bubble">Ask me anything about NSE-listed stocks — fundamentals, comparisons, sector analysis, or market trends. I remember context across your questions.</div>
+          <div class="bubble">Ask about supported NSE stocks — fundamentals, comparisons, sector analysis, or market trends. I remember context across your questions.</div>
         </div>
       </div>
       <div class="examples">
@@ -86,7 +86,7 @@
         <button onclick="ask('Best dividend yield stocks')">Dividend stocks</button>
       </div>
       <div id="input-area">
-        <input id="q" type="text" placeholder="Ask about any NSE stock..." onkeydown="if(event.key==='Enter') send()" />
+        <input id="q" type="text" placeholder="Ask about supported NSE stocks..." onkeydown="if(event.key==='Enter') send()" />
         <button id="btn" onclick="send()">Ask</button>
       </div>
     </div>
@@ -263,7 +263,7 @@
         const res = await fetch('/query/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query, history, session_id: sessionId }),
+          body: JSON.stringify({ query, history: history.slice(-8), session_id: sessionId }),
           signal: activeController.signal
         });
         if (!res.ok) {

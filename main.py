@@ -10,11 +10,8 @@ from fastapi.responses import FileResponse
 from sse_starlette.sse import EventSourceResponse
 from pydantic import BaseModel, Field, field_validator
 from agent import run_query, stream_query_events
-from rag import build_index, retrieve, retrieval_backend_status
+from rag import build_index, retrieval_backend_status
 from data import STOCKS, fetch_multiple_async, get_snapshot_data
-from classifier import classify_query
-from evaluator import score_confidence
-from streamer import stream_answer
 from dotenv import load_dotenv
 from cache import cache
 import yfinance as yf
@@ -82,6 +79,14 @@ class HistoryTurn(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     answer: str = Field(..., min_length=1, max_length=10000)
 
+    @field_validator("query", "answer")
+    @classmethod
+    def fields_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("history fields must not be blank")
+        return value
+
 
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
@@ -106,9 +111,25 @@ class RegisterRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=50)
     password: str = Field(..., min_length=6)
 
+    @field_validator("username")
+    @classmethod
+    def username_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("username must contain at least 3 non-whitespace characters")
+        return value
+
 class LoginRequest(BaseModel):
-    username: str
+    username: str = Field(..., min_length=1, max_length=50)
     password: str
+
+    @field_validator("username")
+    @classmethod
+    def username_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("username must not be blank")
+        return value
 
 @app.get("/")
 async def root():
@@ -117,7 +138,7 @@ async def root():
 @app.post("/query")
 @limiter.limit("20/minute")
 async def query_endpoint(request: Request, req: QueryRequest, db: Session = Depends(get_db),
-                         username: str = Depends(get_current_user)):
+                         username: str | None = Depends(get_current_user)):
     logger.info(f"Query received: {req.query}")
     start_time = time.time()
 
@@ -125,6 +146,23 @@ async def query_endpoint(request: Request, req: QueryRequest, db: Session = Depe
     cached = cache.get(req.query, history)
     if cached:
         logger.info(f"Cache hit for: {req.query}")
+        if db:
+            try:
+                confidence = cached.get("confidence", {})
+                db.add(QueryLog(
+                    session_id=req.session_id or hashlib.sha256(req.query.encode()).hexdigest()[:64],
+                    username=username,
+                    query=req.query,
+                    query_type=cached.get("query_type"),
+                    answer=cached.get("answer", ""),
+                    confidence_score=confidence.get("confidence_score"),
+                    confidence_label=confidence.get("confidence_label"),
+                    latency_ms=int((time.time() - start_time) * 1000),
+                ))
+                db.commit()
+            except Exception as e:
+                db.rollback()
+                logger.warning(f"Cached query log failed: {e}")
         return cached
 
     try:
@@ -175,7 +213,7 @@ async def clear_cache(_: str = Depends(require_admin)):
 @app.post("/query/stream")
 @limiter.limit("20/minute")
 async def query_stream(request: Request, req: QueryRequest, db: Session = Depends(get_db),
-                       username: str = Depends(get_current_user)):
+                       username: str | None = Depends(get_current_user)):
     logger.info(f"Stream query: {req.query}")
     start_time = time.time()
     history = req.history_payload()
@@ -184,6 +222,24 @@ async def query_stream(request: Request, req: QueryRequest, db: Session = Depend
     async def event_generator():
         try:
             if cached:
+                if db:
+                    try:
+                        confidence = cached.get("confidence", {})
+                        session_id = req.session_id or hashlib.sha256(req.query.encode()).hexdigest()[:64]
+                        db.add(QueryLog(
+                            session_id=session_id,
+                            username=username,
+                            query=req.query,
+                            query_type=cached.get("query_type"),
+                            answer=cached.get("answer", ""),
+                            confidence_score=confidence.get("confidence_score"),
+                            confidence_label=confidence.get("confidence_label"),
+                            latency_ms=int((time.time() - start_time) * 1000),
+                        ))
+                        db.commit()
+                    except Exception as exc:
+                        db.rollback()
+                        logger.warning(f"Cached stream query log failed: {exc}")
                 yield {
                     "event": "token",
                     "data": json.dumps({"t": cached["answer"]}),

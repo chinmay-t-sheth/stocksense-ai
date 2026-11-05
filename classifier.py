@@ -36,7 +36,7 @@ SECTOR_KEYWORDS = [
 ]
 
 TREND_KEYWORDS = [
-    "trend", "market", "outlook", "rally", "bull", "bear",
+    "trend", "market trend", "market outlook", "outlook", "rally", "bull", "bear",
     "nifty", "sensex"
 ]
 

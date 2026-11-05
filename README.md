@@ -9,22 +9,22 @@ pinned: false
 
 # StockSense AI
 
-AI-assisted stock research service for NSE-listed Indian equities. Ask questions in natural language and receive source-aware answers, historical intraday rankings, and streaming responses. It is a research tool, not a broker, execution system, or validated trading signal.
+AI-assisted research for 50 supported NSE-listed Indian equities. Ask questions in natural language, inspect company data and historical intraday rankings, or use the price charts. Answers include source and freshness context where available. It is a research tool, not a broker, execution system, or validated trading signal.
 
 ## Live Demo
 
 🚀 [https://huggingface.co/spaces/chinmay-t-sheth/stocksense-ai](https://huggingface.co/spaces/chinmay-t-sheth/stocksense-ai)
 
-> **Note:** Demo runs without PostgreSQL/Redis/Celery. Core AI features work. Auth, query logging, and scheduled ranking unavailable in demo.
+> **Note:** The demo can run without PostgreSQL, Redis, or Celery. In that mode, query and rate-limit caches use process memory, database-backed authentication and logging are unavailable, and scheduled jobs do not run. Query answering still requires a configured Groq key and usable retrieval data.
 
 ## Architecture
 
 ```
-User Query
+Browser question + conversation history
     │
     ▼
 ┌─────────────────────────────────────────────────────────┐
-│  FastAPI Backend (async, rate limited, optional JWT)    │
+│  FastAPI Backend (validation, rate limit, optional JWT) │
 │  Rate limit: 20 req/min per IP (Redis or memory)        │
 └─────────────────────────┬───────────────────────────────┘
                           │
@@ -32,7 +32,8 @@ User Query
            │  Cache Layer                │
            │  Redis (production)         │
            │  In-memory fallback (demo)  │
-           │  TTL: 5 minutes             │
+           │  TTL: 5 minutes; full       │
+           │  request history in key     │
            └──────────────┬──────────────┘
                           │ cache miss
                           ▼
@@ -69,17 +70,15 @@ User Query
 
 ## How a Query Flows Through the System
 
-1. **Browser** sends `POST /query/stream` with query and history
-2. **main.py** checks rate limit → checks Redis cache → calls `run_query()` in thread pool
-3. **agent.py Node 1 (Planner)** → `classifier.py` → returns `query_type` and `entities`
-4. **agent.py Node 2 (Fetcher)**:
-   - If `ranking` → `ranker.py` reads the latest complete run from PostgreSQL and reports its age
-   - If stock query → `data.py` checks Postgres `stock_cache` → yfinance + Screener.in
-5. **agent.py Node 3 (Retriever)** → `rag.py` → `hybrid_search.py` (BM25 + semantic) → `reranker.py` (cross-encoder) → top 5 chunks
-6. **agent.py Node 4 (Answerer)** → builds context from chunks + fetched data + history → configured Groq model → `evaluator.py` scores it
-7. **main.py** forwards actual Groq deltas through SSE; cache/log writes happen after the terminal event
-8. **main.py** logs to Postgres `query_log` → stores in Redis cache
-9. **Browser** renders tokens progressively → shows confidence badge → stores history
+1. **Browser** sends `POST /query/stream` with a question, up to 8 prior turns, and a session ID. The backend validates and trims the text, then applies the per-IP rate limit. An optional bearer token identifies a logged-in user; invalid tokens are rejected.
+2. **`main.py`** checks the query cache. Its key includes the normalized question, the full supplied history, and a cache version. A hit returns the saved answer as an SSE token and completion event; when PostgreSQL is available, the request is logged.
+3. On a miss, **`agent.py`** runs planner → fetcher → retriever, streams actual provider text deltas from Groq, evaluates the completed answer, and emits the final SSE event with confidence metadata and updated history. The streaming path calls these workflow functions directly; non-streaming `POST /query` runs the equivalent LangGraph graph through `run_query()` in a worker thread.
+4. **Planner (`classifier.py`)** uses ordered keyword rules and stock aliases to label the query as `single_stock`, `comparison`, `sector`, `trend`, `ranking`, or `unknown`.
+5. **Fetcher** uses the latest completed PostgreSQL ranking run for ranking questions, then attempts a quick live calculation if saved results are absent. For company questions it gets supported-stock data from `data.py`, which prefers a fresh PostgreSQL cache, then live yfinance/Screener.in providers, then a clearly marked stale snapshot.
+6. **Retriever (`rag.py`)** searches indexed stock-data chunks. The normal path combines BM25 keyword scores and ChromaDB semantic scores, then reranks candidates with a cross-encoder. If native retrieval dependencies or services fail, or the native index is empty, it falls back to lexical search over bundled snapshot data. `/ready` reports this as `lexical-fallback`.
+7. **Answerer** builds a prompt from retrieved text, fetched data, and recent conversation turns, then calls the configured Groq model. For ranking answers it includes the ranking data date and staleness status when supplied. `evaluator.py` calculates a heuristic grounding/coverage score; it is not a calibrated probability of correctness.
+8. After a successful answer, **`main.py`** caches the result for five minutes and logs the request to PostgreSQL when available. The browser displays provider deltas, safely escapes rendered answer text, and updates conversation history from the completion event.
+9. **Price charts** use a separate `GET /stocks/{symbol}/history` request and are not part of the AI query pipeline.
 
 ## Tech Stack
 
@@ -88,11 +87,11 @@ User Query
 | Agent orchestration | LangGraph | 4-node stateful graph with typed state |
 | LLM | Groq — configurable with `GROQ_MODEL` | Answer generation; default `openai/gpt-oss-20b` |
 | Streaming | SSE provider deltas | Real upstream streaming with terminal evaluation metadata |
-| Embeddings | HuggingFace sentence-transformers | all-MiniLM-L6-v2, local, free |
-| Vector store | ChromaDB | 200 chunks, cosine similarity |
+| Embeddings | HuggingFace sentence-transformers | all-MiniLM-L6-v2, local model |
+| Vector store | ChromaDB | Up to 200 stock-data chunks, cosine similarity |
 | Keyword search | BM25 (rank-bm25) | Exact financial term matching |
 | Re-ranking | CrossEncoder ms-marco-MiniLM-L-6-v2 | Retrieve-then-rerank pattern |
-| Query cache | Redis + memory fallback | 5-min TTL, zero repeat API cost |
+| Query cache | Redis + memory fallback | 5-min TTL; avoids repeat model calls for matching question/history |
 | Stock cache | PostgreSQL JSON | 1-hour TTL, reduces provider calls |
 | Query logging | PostgreSQL | Latency, confidence, type per query |
 | Rankings | PostgreSQL stock_rankings | Two-pass intraday ranker results |
@@ -100,7 +99,7 @@ User Query
 | Rate limiting | slowapi + Redis/memory | 20 req/min per IP |
 | Background jobs | Celery + Redis broker | Scheduled daily ranking + index rebuild |
 | Migrations | Alembic | Schema versioned like code |
-| Price data | yfinance async | Live NSE OHLCV data |
+| Price data | yfinance | OHLCV and company data; synchronous yfinance calls are offloaded to a worker thread |
 | Fundamental data | Screener.in scrape | ROCE, ROE, PE, book value |
 | Intraday ranking | Two-pass ranker | Magnitude (snap-to-EOD) + Trend (R² + HA) |
 | MCP server | FastMCP | 3 tools for Claude tool-use protocol |
@@ -117,7 +116,7 @@ User Query
 - **Hybrid retrieval** — BM25 keyword + ChromaDB semantic, 50/50 blend
 - **Cross-encoder re-ranking** — retrieve 10 candidates, rerank to top 5
 - **Multi-turn memory** — entity injection from history for follow-up questions
-- **Confidence scoring** — grounding (40%) + coverage (60%) - hallucination penalty
+- **Heuristic answer scoring** — phrase-based grounding (40%) + word overlap (60%) - phrase penalty; this is a signal, not a calibrated probability
 - **MCP server** — 3 tools for any Claude-powered client
 
 ### Quantitative Ranking
@@ -127,18 +126,18 @@ User Query
 - **REST endpoint** — `GET /stocks/rank` returns one complete run with run ID, as-of date, and stale flag
 
 ### Backend Layer
-- **Async FastAPI** — all endpoints async, blocking calls in `asyncio.to_thread`
+- **FastAPI** — async endpoints; blocking model and chart-history calls are offloaded where needed
 - **PostgreSQL** — query_log, stock_cache (1hr TTL), stock_rankings, users
 - **Redis** — distributed query cache + rate limiting backend
 - **Celery** — scheduled index rebuild (2 AM IST) + daily rank (9:30 AM IST)
-- **JWT auth** — register/login/protected endpoints (backend complete, frontend uses anonymous)
+- **JWT auth** — register/login/protected admin operations (frontend query requests are anonymous)
 - **Rate limiting** — 20 req/min per IP, Redis backend, memory fallback
 - **Alembic migrations** — schema versioned and trackable
 - **Graceful degradation** — works without Postgres/Redis (HuggingFace demo mode)
 
 ### Data Layer
-- **Two sources** — yfinance (raw financials) + Screener.in (Indian market ratios)
-- **Async parallel fetch** — all stocks fetched concurrently via `asyncio.gather`
+- **Two sources** — yfinance data plus Screener.in ratios when the site is reachable
+- **Parallel fetch** — multiple symbols are gathered concurrently with `asyncio.gather`; yfinance calls run in worker threads
 - **Source-aware fallback** — fresh PostgreSQL cache → live providers → explicitly stale JSON snapshot
 - **50 NSE stocks** — IT, Banking, Pharma, Auto, FMCG, Energy, Finance
 
@@ -212,7 +211,7 @@ Works without PostgreSQL/Redis. Core AI features fully functional.
 |---------|---------|------------|
 | AI stock research | ✅ | ✅ |
 | Price charts | ✅ | ✅ |
-| Query caching | ⚠️ Memory only | ✅ Redis |
+| Query caching | ⚠️ Process memory only | ✅ Redis |
 | Query logging | ❌ | ✅ PostgreSQL |
 | Stock data cache | ❌ | ✅ PostgreSQL 1hr TTL |
 | JWT auth | ❌ | ✅ |
@@ -233,15 +232,16 @@ Works without PostgreSQL/Redis. Core AI features fully functional.
 | Method | Endpoint | Description |
 |---|---|---|
 | POST | `/query` | Non-streaming, Redis cached, logged to Postgres |
-| POST | `/query/stream` | Real provider-delta SSE, cached and logged after completion |
+| POST | `/query/stream` | SSE; streams provider deltas on a miss and emits the cached answer on a hit |
 
 ### Stocks
 | Method | Endpoint | Description |
 |---|---|---|
 | GET | `/stocks` | All 50 supported NSE symbols |
-| GET | `/stocks/rank` | Today's intraday rankings from Postgres |
+| GET | `/stocks/rank` | Latest completed intraday ranking run from Postgres, including as-of/stale metadata |
 | GET | `/stocks/{symbol}` | Live fundamentals, Postgres cached 1hr |
 | GET | `/stocks/{symbol}/history?period=3mo` | OHLCV for Chart.js |
+| POST | `/index` | Admin JWT required; start an index build as a FastAPI background task |
 
 ### Admin
 | Method | Endpoint | Description |
@@ -257,13 +257,15 @@ Works without PostgreSQL/Redis. Core AI features fully functional.
 | GET | `/analytics` | Query insights from Postgres |
 | GET | `/cache/stats` | Cache hits, misses, backend type |
 | DELETE | `/cache` | Clear Redis/memory cache |
-| GET | `/health` | Status, version, stock count |
+| GET | `/health` | Liveness-style status, version, configured stock count, database status |
+| GET | `/live` | Lightweight container liveness check |
+| GET | `/ready` | Groq configuration, optional services, and retrieval backend status |
 
 ## MCP Tools
 
 ```python
 get_stock_info(symbol: str)    # Live fundamentals for any supported stock
-search_stocks(query: str)      # Hybrid semantic search over 200 chunks
+search_stocks(query: str)      # Hybrid keyword + semantic retrieval over indexed chunks
 list_supported_stocks()        # All 50 NSE symbols
 ```
 
@@ -311,8 +313,22 @@ CREATE TABLE stock_cache (
     expires_at TIMESTAMP
 );
 
+CREATE TABLE ranking_runs (
+    run_id VARCHAR(36) PRIMARY KEY,
+    run_date DATE NOT NULL,
+    as_of_date DATE,
+    status VARCHAR(20) NOT NULL,
+    algorithm_version VARCHAR(20) NOT NULL,
+    universe_size INTEGER,
+    result_count INTEGER,
+    failure_count INTEGER,
+    started_at TIMESTAMP NOT NULL,
+    completed_at TIMESTAMP
+);
+
 CREATE TABLE stock_rankings (
     id SERIAL PRIMARY KEY,
+    run_id VARCHAR(36) NOT NULL REFERENCES ranking_runs(run_id),
     symbol VARCHAR(20),
     rank INTEGER,
     combined_score FLOAT,
@@ -321,13 +337,18 @@ CREATE TABLE stock_rankings (
     mag_score FLOAT,
     mag_bias VARCHAR(20),
     mag_p_abs2 FLOAT,
+    mag_p_abs3 FLOAT,
+    mag_mean_abs FLOAT,
     trend_score FLOAT,
     trend_direction VARCHAR(10),
     avg_r2 FLOAT,
     avg_ha_score FLOAT,
     total_days INTEGER,
-    run_date VARCHAR(10),
-    ranked_at TIMESTAMP DEFAULT NOW()
+    up_days INTEGER,
+    down_days INTEGER,
+    run_date DATE NOT NULL,
+    ranked_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (run_id, symbol)
 );
 ```
 
@@ -362,7 +383,7 @@ Combined = 50% MagNorm + 50% TrendNorm (both normalized 0-100)
 | Job | Schedule | What It Does |
 |-----|----------|-------------|
 | `rebuild_index_task` | 2:00 AM IST | Re-fetches 50 stocks, re-embeds 200 chunks |
-| `run_daily_rank_task` | 9:30 AM IST | Two-pass rank of the 208-symbol universe, stores one atomic ranking run |
+| `run_daily_rank_task` | 9:30 AM IST | Two-pass rank of the 208-symbol universe, stores one complete ranking run with an as-of date |
 | `warm_stock_cache_task` | Manual trigger | Pre-fetches all 50 stocks into Postgres cache |
 
 ## Tests

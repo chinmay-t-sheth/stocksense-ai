@@ -140,7 +140,9 @@ def retrieval_backend_status() -> str:
     if _native_retrieval_available is False:
         return "lexical-fallback"
     try:
-        get_collection().count()
+        if get_collection().count() == 0:
+            _native_retrieval_available = False
+            return "lexical-fallback"
         get_embed_model()
         _native_retrieval_available = True
         return "semantic"
@@ -157,6 +159,9 @@ def retrieve(query: str, n_results: int = 5) -> list[str]:
         from reranker import rerank
         # Fetch more candidates than needed, then rerank down to n_results
         candidates = hybrid_retrieve(query, n_results=n_results * 2)
+        if not candidates:
+            print("[retriever] native index returned no candidates; using lexical snapshot fallback")
+            return lexical_snapshot_retrieve(query, n_results=n_results)
         results = rerank(query, candidates, top_k=n_results)
         _native_retrieval_available = True
         return results

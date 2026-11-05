@@ -30,10 +30,9 @@ class RedisCache:
             print(f"[cache] Redis unavailable — using in-memory fallback: {e}")
 
     def _key(self, query: str, history: list) -> str:
-        recent_history = history[-4:] if history else []
         payload = json.dumps({
             "query": query.strip().lower(),
-            "history": recent_history,
+            "history": history or [],
             "version": self.version,
         }, sort_keys=True)
         return f"stocksense:query:{hashlib.md5(payload.encode()).hexdigest()}"

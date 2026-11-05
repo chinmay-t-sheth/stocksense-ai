@@ -26,6 +26,12 @@ def test_unknown_query_is_not_forced_to_single_stock():
     assert classify_query("explain duration risk")["query_type"] == "unknown"
 
 
+def test_market_cap_question_about_a_stock_is_not_misclassified_as_market_trend():
+    result = classify_query("What is TCS market cap?")
+    assert result["query_type"] == "single_stock"
+    assert result["entities"] == ["TCS"]
+
+
 def test_cache_key_uses_every_history_turn_used_by_agent():
     cache = RedisCache(ttl_seconds=60, force_memory=True)
     history_a = [
@@ -40,6 +46,22 @@ def test_cache_key_uses_every_history_turn_used_by_agent():
     ]
     cache.set("is it expensive?", history_a, {"answer": "TCS"})
     assert cache.get("is it expensive?", history_b) is None
+
+
+def test_cache_key_includes_older_history_used_for_entity_resolution():
+    cache = RedisCache(ttl_seconds=60, force_memory=True)
+    shared_recent_history = [
+        {"query": "general question 1", "answer": "a"},
+        {"query": "general question 2", "answer": "b"},
+        {"query": "general question 3", "answer": "c"},
+        {"query": "general question 4", "answer": "d"},
+    ]
+    history_a = [{"query": "Tell me about TCS", "answer": "TCS answer"}, *shared_recent_history]
+    history_b = [{"query": "Tell me about INFY", "answer": "INFY answer"}, *shared_recent_history]
+
+    cache.set("what is its PE?", history_a, {"answer": "TCS PE"})
+
+    assert cache.get("what is its PE?", history_b) is None
 
 
 def test_password_hash_is_salted_and_not_plain_sha256():
@@ -71,3 +93,15 @@ def test_frontend_does_not_render_user_input_with_inner_html():
     append = re.search(r"function appendMsg\(role, text\).*?\n\s*}", html, re.S)
     assert append
     assert "innerHTML" not in append.group(0)
+
+
+def test_frontend_does_not_claim_all_market_data_is_live():
+    html = (ROOT / "frontend" / "index.html").read_text()
+    assert "Live NSE Data" not in html
+    assert "any NSE stock" not in html
+    assert "anything about NSE-listed stocks" not in html
+
+
+def test_frontend_caps_sent_history_to_api_limit():
+    html = (ROOT / "frontend" / "index.html").read_text()
+    assert "history: history.slice(-8)" in html

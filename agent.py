@@ -1,6 +1,6 @@
 from typing import TypedDict
 from langgraph.graph import StateGraph, END
-from classifier import classify_query
+from classifier import classify_query, extract_entities
 from rag import retrieve
 from evaluator import score_confidence
 from data import get_stock_data
@@ -50,12 +50,12 @@ def fetcher_node(state: AgentState) -> AgentState:
 
     if state["query_type"] == "ranking":
         # Step 1: Try pre-computed rankings from Postgres
+        db = None
         try:
             from database import SessionLocal
             from ranker import get_rankings_from_db
             db = SessionLocal()
             rankings = get_rankings_from_db(db, top_n=10)
-            db.close()
             if rankings:
                 fetched["rankings"] = rankings
                 print(f"[fetcher] loaded {len(rankings)} rankings from DB")
@@ -65,6 +65,12 @@ def fetcher_node(state: AgentState) -> AgentState:
         except Exception as e:
             print(f"[fetcher] ranking DB fetch failed: {e}")
             fetched["rankings"] = []
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception as e:
+                    print(f"[fetcher] ranking DB close failed: {e}")
 
         # Step 2: If DB had nothing, run the ranker live (quick mode ~50 stocks)
         if not fetched["rankings"]:
@@ -86,6 +92,7 @@ def fetcher_node(state: AgentState) -> AgentState:
                             "avg_r2": r.get("avg_r2", 0),
                             "avg_ha_score": r.get("avg_ha_score", 0),
                             "mag_p_abs2": r.get("mag_p_abs2", 0),
+                            "as_of": r.get("data_as_of", "unknown"),
                             "ranked_at": "live"
                         })
                     fetched["rankings"] = formatted
@@ -110,14 +117,11 @@ def retriever_node(state: AgentState) -> AgentState:
 
     # If no entities, search all history for last mentioned stock
     if not state["entities"] and state.get("history"):
-        from data import STOCKS
         found = None
         for turn in reversed(state["history"]):
-            for s in STOCKS:
-                if s.lower() in turn["query"].lower():
-                    found = s
-                    break
-            if found:
+            entities = extract_entities(turn.get("query", ""))
+            if entities:
+                found = entities[-1]
                 break
         if found:
             query = f"{found} {query}"
@@ -137,9 +141,15 @@ def build_messages(state: AgentState) -> list[dict]:
         context_parts.append(chunk)
 
     if fetched.get("rankings"):
-        context_parts.append("\n=== Today's Intraday Rankings ===")
+        rankings = fetched["rankings"]
+        as_of = rankings[0].get("as_of") or rankings[0].get("ranked_at", "unknown")
+        stale_value = rankings[0].get("stale")
+        stale_label = "yes" if stale_value is True else "no" if stale_value is False else "unknown"
+        context_parts.append(
+            f"\n=== Intraday Rankings (data as of {as_of}; stale: {stale_label}) ==="
+        )
         context_parts.append("Rank | Symbol | Score | Magnitude | Trend | Bias | Direction")
-        for r in fetched["rankings"]:
+        for r in rankings:
             context_parts.append(
                 f"#{r['rank']} {r['symbol']} — Combined: {r['combined_score']}, "
                 f"Magnitude: {r['mag_norm']}, Trend: {r['trend_norm']}, "
@@ -227,6 +237,17 @@ def stream_llm(messages: list[dict], client=None):
             yield delta
 
 
+def build_evaluation_context(state: AgentState) -> list[str]:
+    """Include every source of facts available to the answer in its score context."""
+    context = list(state.get("retrieved_chunks", []))
+    for key, value in state.get("fetched_data", {}).items():
+        if key == "rankings":
+            context.extend(str(row) for row in value)
+        else:
+            context.append(f"{key}: {value}")
+    return context
+
+
 # --- Node 4: Answerer ---
 def answerer_node(state: AgentState) -> AgentState:
     messages = build_messages(state)
@@ -244,9 +265,7 @@ def answerer_node(state: AgentState) -> AgentState:
         raise RuntimeError("LLM returned an incomplete answer")
     print(f"[answerer] generated answer ({len(answer)} chars)")
 
-    evaluation_context = list(state["retrieved_chunks"])
-    if state.get("fetched_data", {}).get("rankings"):
-        evaluation_context.extend(str(r) for r in state["fetched_data"]["rankings"])
+    evaluation_context = build_evaluation_context(state)
     evaluation = score_confidence(answer, evaluation_context)
     print(f"[answerer] confidence={evaluation['confidence_label']}")
 
@@ -278,9 +297,7 @@ def stream_query_events(query: str, history: list = None):
     answer = "".join(pieces)
     if len(answer.strip()) < 30:
         raise RuntimeError("LLM returned an incomplete streamed answer")
-    evaluation_context = list(state["retrieved_chunks"])
-    if state.get("fetched_data", {}).get("rankings"):
-        evaluation_context.extend(str(r) for r in state["fetched_data"]["rankings"])
+    evaluation_context = build_evaluation_context(state)
     evaluation = score_confidence(answer, evaluation_context)
     updated_history = state["history"] + [{"query": query, "answer": answer}]
     yield {

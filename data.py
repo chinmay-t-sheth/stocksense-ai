@@ -139,6 +139,7 @@ async def fetch_multiple_async(symbols: list[str]) -> dict:
 
 def get_stock_data(symbol: str) -> dict:
     """Sync wrapper — checks Postgres cache, then snapshot, then live fetch."""
+    db = None
     try:
         from database import SessionLocal, StockCache
         db = SessionLocal()
@@ -148,7 +149,6 @@ def get_stock_data(symbol: str) -> dict:
         ).first()
         if cached:
             print(f"[data] cache hit for {symbol}")
-            db.close()
             result = dict(cached.data or {})
             result.setdefault("source", "postgres_cache")
             result.setdefault("stale", False)
@@ -159,15 +159,21 @@ def get_stock_data(symbol: str) -> dict:
             )
             result["cached"] = True
             return result
-        db.close()
     except Exception:
         pass
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
 
     # Prefer live data. The bundled snapshot is only a labelled stale fallback.
     try:
         result = asyncio.run(fetch_multiple_async([symbol]))[symbol]
         if result.get("error") or result.get("current_price") is None:
             raise RuntimeError(result.get("error") or "live response has no current price")
+        db = None
         try:
             from database import SessionLocal, StockCache
             db = SessionLocal()
@@ -184,9 +190,18 @@ def get_stock_data(symbol: str) -> dict:
                     expires_at=datetime.now() + timedelta(hours=1)
                 ))
             db.commit()
-            db.close()
         except Exception:
-            pass
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
         return result
     except Exception as e:
         print(f"[data] live fetch failed: {e}")
