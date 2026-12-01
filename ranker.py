@@ -12,16 +12,26 @@ Pass 2 — TREND-PERSISTENCE (original): Measures R² trend quality + HA consist
   Direction-agnostic; rewards diagonal trending days, penalizes sideways/choppy.
 
 Final combined score = 50% MagNorm + 50% TrendNorm (both percentile-ranked).
+
+Only completed trading sessions are scored: today is excluded until the close,
+and days with too few bars are ignored by both passes. All stocks in one result
+share the same "as of" date.
+
+The score describes past intraday behaviour. It has not been backtested and is
+not a forecast.
 ============================================================================
 """
 
-import pandas as pd
-import numpy as np
-import yfinance as yf
+import logging
 from datetime import datetime, time
-import warnings
+from zoneinfo import ZoneInfo
 
-warnings.filterwarnings('ignore')
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+logger = logging.getLogger("stocksense.ranker")
+IST = ZoneInfo("Asia/Kolkata")
 
 # ---------------------------------------------------------------------------
 # CONFIG
@@ -32,6 +42,7 @@ INTERVAL = "5m"
 
 MIN_BARS_PER_DAY = 40
 MIN_TOTAL_DAYS = 15
+MAX_CONSECUTIVE_FAILURES = 25
 
 SESSION_START = time(9, 15)
 SESSION_END = time(15, 30)
@@ -100,21 +111,6 @@ RANKER_SYMBOLS = [
     "UNITDSPR", "VBL", "VEDL", "VMM", "IDEA", "VOLTAS",
     "WAAREEENER", "WIPRO", "YESBANK", "ZYDUSLIFE",
 ]
-
-# Quick-rank subset for live/startup use (top liquid names)
-QUICK_RANK_SYMBOLS = [
-    "RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK",
-    "AXISBANK", "SBIN", "BAJFINANCE", "KOTAKBANK", "LT",
-    "WIPRO", "HCLTECH", "TECHM", "MARUTI", "TITAN",
-    "SUNPHARMA", "DRREDDY", "CIPLA", "ITC", "HINDUNILVR",
-    "ADANIPORTS", "NTPC", "POWERGRID", "TATASTEEL", "JSWSTEEL",
-    "BHARTIARTL", "INDUSINDBK", "TATAPOWER", "COALINDIA", "ONGC",
-    "BAJAJ-AUTO", "HEROMOTOCO", "EICHERMOT", "TVSMOTOR", "M&M",
-    "DLF", "GODREJPROP", "OBEROIRLTY", "TRENT", "DIXON",
-    "POLYCAB", "HAL", "BEL", "JINDALSTEL", "HINDALCO",
-    "VEDL", "BPCL", "GAIL", "PERSISTENT", "COFORGE",
-]
-
 
 # ---------------------------------------------------------------------------
 # UTILITY: Percentile ranking
@@ -208,7 +204,8 @@ def fetch_intraday(symbol: str) -> pd.DataFrame:
             data['Low'] = data[['Open', 'Close']].min(axis=1)
 
         return data
-    except Exception:
+    except Exception as exc:
+        logger.warning("Intraday download failed for %s: %s", symbol, exc)
         return None
 
 
@@ -216,16 +213,29 @@ def fetch_intraday(symbol: str) -> pd.DataFrame:
 # PASS 1: MAGNITUDE LOGIC
 # ---------------------------------------------------------------------------
 
-def get_date_key(dt):
-    """Return a date object from a datetime (timezone-aware or naive)."""
-    if hasattr(dt, 'date'):
-        return dt.date()
-    return dt
+def to_ist(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Convert bar timestamps to India time. Naive timestamps are treated as UTC."""
+    if index.tz is None:
+        index = index.tz_localize('UTC')
+    return index.tz_convert('Asia/Kolkata')
 
 
-def get_hour_minute(dt):
-    """Return (hour, minute) tuple from datetime, handling IST conversion."""
-    return dt.hour, dt.minute
+def completed_sessions(data: pd.DataFrame, now: datetime = None) -> pd.DataFrame:
+    """Keep regular-hours bars from sessions that are finished and long enough.
+
+    Without this, a run during market hours would score a few minutes of today
+    as if it were a whole trading day.
+    """
+    now = (now or datetime.now(IST)).astimezone(IST)
+    idx = to_ist(data.index)
+    times = pd.Series(idx.time, index=data.index)
+    dates = pd.Series(idx.date, index=data.index)
+    in_session = (times >= SESSION_START) & (times <= SESSION_END)
+    if now.time() < SESSION_END:
+        in_session &= dates != now.date()
+    bars = dates[in_session].value_counts()
+    full_days = set(bars[bars >= MIN_BARS_PER_DAY].index)
+    return data[in_session & dates.isin(full_days)]
 
 
 def compute_magnitude(data: pd.DataFrame) -> dict:
@@ -234,11 +244,7 @@ def compute_magnitude(data: pd.DataFrame) -> dict:
     For each trading day: snap price (≥9:20 AM) and EOD price (≤3:15 PM).
     Returns daily % moves and derived statistics.
     """
-    idx = data.index
-    if idx.tz is None:
-        idx_ist = idx.tz_localize('UTC').tz_convert('Asia/Kolkata')
-    else:
-        idx_ist = idx.tz_convert('Asia/Kolkata')
+    idx_ist = to_ist(data.index)
 
     df = data.copy()
     df['date'] = idx_ist.date
@@ -387,12 +393,7 @@ def calculate_ha_consistency(ha_colors: np.ndarray) -> dict:
 
 
 def analyze_daily_sessions(data: pd.DataFrame) -> dict:
-    idx = data.index
-
-    if idx.tz is None:
-        idx_ist = idx.tz_localize('UTC').tz_convert('Asia/Kolkata')
-    else:
-        idx_ist = idx.tz_convert('Asia/Kolkata')
+    idx_ist = to_ist(data.index)
 
     df = data.copy()
     df['date'] = idx_ist.date
@@ -506,117 +507,70 @@ def analyze_daily_sessions(data: pd.DataFrame) -> dict:
 # RUNNER (updated for two-pass)
 # ---------------------------------------------------------------------------
 
-def analyze_symbol_full(symbol: str) -> dict:
+def analyze_symbol_full(symbol: str, now: datetime = None) -> dict:
     """
     Fetches data once and runs BOTH magnitude (Pass 1) and
-    trend-persistence (Pass 2) analyses.
+    trend-persistence (Pass 2) analyses on completed sessions.
+    Returns None unless both passes succeed.
     """
     data = fetch_intraday(symbol)
     if data is None:
         return None
+    data = completed_sessions(data, now)
+    if data.empty:
+        return None
 
     mag_result = compute_magnitude(data)
     trend_result = analyze_daily_sessions(data)
-
-    if mag_result is None and trend_result is None:
+    if mag_result is None or trend_result is None:
         return None
 
-    idx = data.index
-    idx_ist = idx.tz_localize('UTC').tz_convert('Asia/Kolkata') if idx.tz is None else idx.tz_convert('Asia/Kolkata')
-    counts = pd.Series(idx_ist.date).value_counts()
-    complete_dates = sorted(day for day, count in counts.items() if count >= MIN_BARS_PER_DAY)
     result = {
         'symbol': symbol.replace('.NS', '').replace('.BO', ''),
-        'data_as_of': complete_dates[-1] if complete_dates else None,
+        'data_as_of': max(to_ist(data.index).date),
     }
-
-    if mag_result:
-        result.update({f'mag_{k}': v for k, v in mag_result.items()})
-    else:
-        result['mag_score_raw'] = None
-
-    if trend_result:
-        result.update({
-            'trend_direction': trend_result['dominant_direction'],
-            'r2_consistency': trend_result['r2_consistency'],
-            'ha_consistency': trend_result['ha_consistency'],
-            'avg_r2': trend_result['avg_r2'],
-            'avg_ha_score': trend_result['avg_ha_score'],
-            'avg_ha_streak': trend_result['avg_ha_streak'],
-            'total_days': trend_result['total_days'],
-            'up_days': trend_result['up_days'],
-            'down_days': trend_result['down_days'],
-        })
-
+    result.update({f'mag_{k}': v for k, v in mag_result.items()})
+    result.update({
+        'trend_direction': trend_result['dominant_direction'],
+        'r2_consistency': trend_result['r2_consistency'],
+        'ha_consistency': trend_result['ha_consistency'],
+        'avg_r2': trend_result['avg_r2'],
+        'avg_ha_score': trend_result['avg_ha_score'],
+        'avg_ha_streak': trend_result['avg_ha_streak'],
+        'total_days': trend_result['total_days'],
+        'up_days': trend_result['up_days'],
+        'down_days': trend_result['down_days'],
+    })
     return result
 
 
-def run(symbols: list, export_path: str = None) -> pd.DataFrame:
-    results = []
-    print(f"\n{'='*110}")
-    print(f"TWO-PASS RANKER: Magnitude + Trend-Persistence ({INTERVAL}, {LOOKBACK_DAYS}d)")
-    print(f"Pass 1 — Magnitude: {W_P2*100:.0f}% pAbs2 + {W_P3*100:.0f}% pAbs3 + {W_MABS*100:.0f}% meanAbs")
-    print(f"Pass 2 — Trend:     {W_R2*100:.0f}% R² + {W_HA*100:.0f}% HA consistency")
-    print(f"Final:  {W_MAG*100:.0f}% MagNorm + {W_TREND*100:.0f}% TrendNorm")
-    print(f"{'='*110}\n")
+def same_session(results: list) -> list:
+    """Drop stocks whose latest session differs from the most common one.
 
-    mag_failures = []
-    trend_failures = []
-
-    for i, sym in enumerate(symbols):
-        print(f"  [{i+1:3d}/{len(symbols)}] {sym:<15}", end=" ")
-        r = analyze_symbol_full(sym)
-        if r is None:
-            print("-- insufficient data (both passes)")
-            mag_failures.append(sym)
-            trend_failures.append(sym)
-            continue
-
-        has_mag = r.get('mag_p_abs2') is not None
-        has_trend = 'r2_consistency' in r
-
-        if not has_mag:
-            mag_failures.append(sym)
-        if not has_trend:
-            trend_failures.append(sym)
-        if not has_mag or not has_trend:
-            print("-- incomplete result (both passes are required)")
-            continue
-
-        mag_str = f"Mag:{r.get('mag_mag_bias', 'N/A'):<10}" if has_mag else "Mag:--        "
-        trend_str = f"Trend:{r.get('trend_direction', 'N/A'):<5}" if has_trend else "Trend:--  "
-        print(f"OK {mag_str} {trend_str} "
-              f"pAbs2:{r.get('mag_p_abs2', '-'):.3f} "
-              f"R²:{r.get('avg_r2', '-'):.3f}")
-
-        results.append(r)
-
+    Scores are relative to each other, so they must cover the same period.
+    """
     if not results:
-        print("\nNo stocks produced valid results.")
-        return None
+        return []
+    dates = [r['data_as_of'] for r in results]
+    common = max(set(dates), key=lambda day: (dates.count(day), day))
+    return [r for r in results if r['data_as_of'] == common]
+
+
+def score(results: list) -> pd.DataFrame:
+    """Turn per-stock measurements into ranked, comparable scores."""
+    results = [dict(r) for r in results]
 
     # ── PASS 1: Magnitude percentile ranking ─────────────────────────────
-    # Compute magnitude score for each stock
-    p2s = [r.get('mag_p_abs2') for r in results]
-    p3s = [r.get('mag_p_abs3') for r in results]
-    mabss = [r.get('mag_mean_abs') for r in results]
+    pct_p2 = percentile_rank([r.get('mag_p_abs2') for r in results])
+    pct_p3 = percentile_rank([r.get('mag_p_abs3') for r in results])
+    pct_mabs = percentile_rank([r.get('mag_mean_abs') for r in results])
 
-    # Percentile rank each component
-    pct_p2 = percentile_rank(p2s)
-    pct_p3 = percentile_rank(p3s)
-    pct_mabs = percentile_rank(mabss)
-
-    # Weighted magnitude score
-    mag_scores = [pct_p2[i] * W_P2 + pct_p3[i] * W_P3 + pct_mabs[i] * W_MABS for i in range(len(results))]
     for i, r in enumerate(results):
-        r['mag_score'] = round(mag_scores[i], 2)
+        r['mag_score'] = round(pct_p2[i] * W_P2 + pct_p3[i] * W_P3 + pct_mabs[i] * W_MABS, 2)
 
     # ── PASS 2: Trend-persistence percentile ranking ─────────────────────
-    r2_raws = [r.get('r2_consistency') for r in results]
-    ha_raws = [r.get('ha_consistency') for r in results]
-
-    r2_pcts = percentile_rank(r2_raws)
-    ha_pcts = percentile_rank(ha_raws)
+    r2_pcts = percentile_rank([r.get('r2_consistency') for r in results])
+    ha_pcts = percentile_rank([r.get('ha_consistency') for r in results])
 
     for i, r in enumerate(results):
         r['r2_percentile'] = round(r2_pcts[i], 1)
@@ -624,108 +578,57 @@ def run(symbols: list, export_path: str = None) -> pd.DataFrame:
         r['trend_score'] = round(r2_pcts[i] * W_R2 + ha_pcts[i] * W_HA, 1)
 
     # ── COMBINED: 50% MagNorm + 50% TrendNorm ────────────────────────────
-    mag_valid = [r['mag_score'] for r in results]
-    trend_valid = [r.get('trend_score') for r in results]
-
-    mag_norms = normalize_0_100(mag_valid)
-    trend_norms = normalize_0_100(trend_valid)
+    mag_norms = normalize_0_100([r['mag_score'] for r in results])
+    trend_norms = normalize_0_100([r['trend_score'] for r in results])
 
     for i, r in enumerate(results):
         r['mag_norm'] = round(mag_norms[i], 1)
         r['trend_norm'] = round(trend_norms[i], 1)
         r['combined_score'] = round(mag_norms[i] * W_MAG + trend_norms[i] * W_TREND, 1)
 
-    # ── Build DataFrame ──────────────────────────────────────────────────
     df = pd.DataFrame(results)
-    df = df.sort_values('combined_score', ascending=False).reset_index(drop=True)
+    df = df.sort_values(['combined_score', 'symbol'], ascending=[False, True]).reset_index(drop=True)
     df.insert(0, 'Rank', df.index + 1)
-
-    if export_path:
-        df.to_csv(export_path, index=False)
-
-    print("\n" + "=" * 130)
-    print("FINAL RANKINGS — 50% Magnitude + 50% Trend-Persistence")
-    print("=" * 130)
-
-    display_cols = [
-        'Rank', 'symbol', 'combined_score',
-        'mag_norm', 'trend_norm',
-        'mag_score', 'mag_mag_bias', 'mag_p_abs2', 'mag_p_abs3', 'mag_mean_abs',
-        'trend_score', 'trend_direction',
-        'r2_percentile', 'ha_percentile',
-        'avg_r2', 'avg_ha_score', 'total_days'
-    ]
-    # Only show columns that exist
-    available_cols = [c for c in display_cols if c in df.columns]
-    print(df[available_cols].to_string(index=False))
-
-    if mag_failures:
-        print(f"\nPass 1 (Magnitude) failures: {len(mag_failures)} — {mag_failures}")
-    if trend_failures:
-        print(f"Pass 2 (Trend) failures:      {len(trend_failures)} — {trend_failures}")
-    if export_path:
-        print(f"\nSaved: {export_path}")
     return df
 
 
-if __name__ == "__main__":
-    choice = input("Symbols (comma-separated) or press Enter for default list: ").strip()
-    syms = [s.strip().upper() for s in choice.split(",") if s.strip()] if choice else RANKER_SYMBOLS
-    run(syms)
-
-def get_top_stocks(symbols: list = None, top_n: int = 10, quick: bool = False) -> list[dict]:
-    """
-    Run ranker and return top_n stocks as list of dicts.
-    
-    Args:
-        symbols: Custom symbol list. Defaults to RANKER_SYMBOLS or QUICK_RANK_SYMBOLS.
-        top_n: Number of top stocks to return.
-        quick: If True, uses the smaller QUICK_RANK_SYMBOLS list (~50 stocks, ~2 min).
-               If False, uses the full RANKER_SYMBOLS list (~200 stocks, ~10 min).
-    """
-    if symbols is None:
-        symbols = QUICK_RANK_SYMBOLS if quick else RANKER_SYMBOLS
-    df = run(symbols)
-    if df is None or df.empty:
-        return []
-    return df.head(top_n).to_dict(orient='records')
+class ProviderOutage(RuntimeError):
+    """Downloads keep failing, so continuing would only waste time."""
 
 
-def get_rankings_from_db(db, top_n: int = 20, target_date=None) -> list[dict]:
-    """Fetch one latest completed ranking run, never a mixture of runs."""
-    from datetime import date
-    target_date = target_date or date.today()
-    try:
-        from database import RankingRun, StockRanking
-        run = db.query(RankingRun).filter(
-            RankingRun.status == "complete",
-            RankingRun.run_date <= target_date,
-        ).order_by(RankingRun.run_date.desc(), RankingRun.completed_at.desc()).first()
-        if run is None:
-            return []
-        rows = db.query(StockRanking).filter(
-            StockRanking.run_id == run.run_id
-        ).order_by(StockRanking.rank).limit(max(1, min(top_n, 200))).all()
+def analyze_many(symbols: list, now: datetime = None) -> tuple:
+    """Return (results, failed symbols). Stops early during a provider outage."""
+    results, failures = [], []
+    consecutive = 0
+    for position, symbol in enumerate(symbols, start=1):
+        result = analyze_symbol_full(symbol, now)
+        if result is None:
+            failures.append(symbol)
+            consecutive += 1
+            if consecutive >= MAX_CONSECUTIVE_FAILURES:
+                raise ProviderOutage(f"{consecutive} stocks in a row had no usable data; "
+                                     "the data provider appears to be unavailable")
+        else:
+            results.append(result)
+            consecutive = 0
+        if position % 25 == 0:
+            logger.info("Ranking progress: %d/%d", position, len(symbols))
+    return results, failures
 
-        return [
-            {
-                "rank": r.rank,
-                "run_id": run.run_id,
-                "as_of": str(run.as_of_date or run.run_date),
-                "stale": run.run_date != target_date,
-                "symbol": r.symbol,
-                "combined_score": r.combined_score,
-                "mag_norm": r.mag_norm,
-                "trend_norm": r.trend_norm,
-                "mag_bias": r.mag_bias,
-                "trend_direction": r.trend_direction,
-                "avg_r2": r.avg_r2,
-                "avg_ha_score": r.avg_ha_score,
-                "mag_p_abs2": r.mag_p_abs2,
-                "ranked_at": str(r.ranked_at)
-            }
-            for r in rows
-        ]
-    except Exception as e:
-        print(f"[ranker] DB fetch failed: {e}")
-        return []
+
+def run(symbols: list, now: datetime = None) -> pd.DataFrame:
+    """Rank the given symbols. Returns None when no symbol produces a result."""
+    results, failures = analyze_many(symbols, now)
+    if failures and results:
+        # Single downloads fail now and then; try each of those once more.
+        retried, failures = analyze_many(failures, now)
+        results += retried
+
+    aligned = same_session(results)
+    excluded = len(results) - len(aligned)
+    if failures or excluded:
+        logger.warning("Ranking skipped %d symbols without usable data (%s) and %d with an older "
+                       "latest session", len(failures), ", ".join(failures[:20]), excluded)
+    if not aligned:
+        return None
+    return score(aligned)

@@ -7,6 +7,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
     services:
       postgres:
         image: postgres:15
@@ -21,20 +25,8 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      GROQ_API_KEY: test-key-not-used-by-unit-tests
-      SECRET_KEY: test-secret-that-is-longer-than-thirty-two-bytes
-      DATABASE_URL: postgresql://stocksense:stocksense@localhost:5432/stocksense
-      REDIS_URL: redis://localhost:6379/0
+      TEST_DATABASE_URL: ${{ matrix.database == 'postgres' && 'postgresql://stocksense:stocksense@localhost:5432/stocksense' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,6 +34,22 @@ jobs:
           python-version: "3.10"
           cache: pip
       - run: pip install -r requirements-dev.txt
-      - run: alembic upgrade head
+      - run: pip check
       - run: pytest -q
-      - run: python -m compileall -q -x '(^|/)(venv|chroma_db)/' .
+      - run: python -m compileall -q -x '(^|/)(venv|data)/' .
+      - run: node --check frontend/app.js
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t stocksense .
+      - name: Start the container and wait until it is ready
+        run: |
+          docker run -d --name app -p 7860:7860 -e SCHEDULER_ENABLED=false stocksense
+          for attempt in $(seq 1 30); do
+            curl -fsS http://localhost:7860/health/ready && exit 0
+            sleep 2
+          done
+          docker logs app
+          exit 1

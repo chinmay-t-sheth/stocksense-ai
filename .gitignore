@@ -2,7 +2,10 @@ venv/
 .env
 __pycache__/
 *.pyc
-chroma_db/
-migrations/versions/*.pyc
 *.egg-info/
+.pytest_cache/
+.cache/
+data/
+chroma_db/
 ranker_*.csv
+.DS_Store

@@ -1,52 +1,70 @@
-import os
-from sqlalchemy import (create_engine, Column, Integer, String, Float, Text,
-                        DateTime, JSON, Boolean, Date, ForeignKey,
-                        UniqueConstraint, text)
-from sqlalchemy.orm import sessionmaker, declarative_base, relationship
+"""Database models, engine and migrations. SQLite and PostgreSQL are supported."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sqlalchemy import (Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer,
+                        String, Text, UniqueConstraint, create_engine, event, text)
+from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 from sqlalchemy.sql import func
-from dotenv import load_dotenv
-from datetime import datetime, timedelta
 
-load_dotenv()
+from config import BASE_DIR, settings
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://stocksense:stocksense@localhost:5432/stocksense")
 Base = declarative_base()
 
-class User(Base):
-    __tablename__ = "users"
-    id = Column(Integer, primary_key=True, index=True)
-    username = Column(String(50), unique=True, index=True, nullable=False)
-    password_hash = Column(String(256), nullable=False)
-    is_active = Column(Boolean, default=True, nullable=False)
-    is_admin = Column(Boolean, default=False, nullable=False)
-    created_at = Column(DateTime, server_default=func.now())
 
-class QueryLog(Base):
-    __tablename__ = "query_log"
-    id = Column(Integer, primary_key=True, index=True)
-    session_id = Column(String(64), index=True)
-    username = Column(String(50), nullable=True, index=True)
-    query = Column(Text, nullable=False)
-    query_type = Column(String(20))
-    answer = Column(Text)
-    confidence_score = Column(Float)
-    confidence_label = Column(String(10))
-    latency_ms = Column(Integer)
-    created_at = Column(DateTime, server_default=func.now())
+def utcnow() -> datetime:
+    """Naive UTC. Every timestamp written by this application uses this."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
-class StockCache(Base):
-    __tablename__ = "stock_cache"
+
+class Fundamental(Base):
+    """Latest known figures for one company. One row per symbol."""
+
+    __tablename__ = "fundamentals"
     symbol = Column(String(20), primary_key=True)
-    data = Column(JSON)
-    fetched_at = Column(DateTime, server_default=func.now())
-    expires_at = Column(DateTime)
+    name = Column(String(200), nullable=False)
+    sector = Column(String(100))
+    industry = Column(String(100))
+    summary = Column(Text)
+    price = Column(Float)
+    market_cap = Column(Float)  # rupees crore
+    pe = Column(Float)
+    pb = Column(Float)
+    roe = Column(Float)  # percent
+    roce = Column(Float)  # percent
+    revenue_growth = Column(Float)  # percent, year on year
+    dividend_yield = Column(Float)  # percent
+    debt_to_equity = Column(Float)  # ratio: 0.5 means debt is half of equity
+    week52_high = Column(Float)
+    week52_low = Column(Float)
+    source = Column(String(10), nullable=False)  # "live" or "snapshot"
+    fetched_at = Column(DateTime, nullable=False)
+    ratios_fetched_at = Column(DateTime)
+    ratios_basis = Column(String(20))  # "consolidated" or "standalone"
+
+
+class RankingRun(Base):
+    __tablename__ = "ranking_runs"
+    run_id = Column(String(36), primary_key=True)
+    run_date = Column(Date, nullable=False, index=True)
+    as_of_date = Column(Date, nullable=True)
+    status = Column(String(20), nullable=False, default="running", index=True)
+    algorithm_version = Column(String(20), nullable=False)
+    universe_size = Column(Integer, default=0)
+    result_count = Column(Integer, default=0)
+    failure_count = Column(Integer, default=0)
+    started_at = Column(DateTime, server_default=func.now(), nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+    rankings = relationship("StockRanking", back_populates="run", cascade="all, delete-orphan")
+
 
 class StockRanking(Base):
     __tablename__ = "stock_rankings"
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     run_id = Column(String(36), ForeignKey("ranking_runs.run_id"), nullable=False, index=True)
-    symbol = Column(String(20), index=True)
-    rank = Column(Integer)
+    symbol = Column(String(20), nullable=False, index=True)
+    rank = Column(Integer, nullable=False)
     combined_score = Column(Float)
     mag_norm = Column(Float)
     trend_norm = Column(Float)
@@ -68,65 +86,72 @@ class StockRanking(Base):
     __table_args__ = (UniqueConstraint("run_id", "symbol", name="uq_ranking_run_symbol"),)
 
 
-class RankingRun(Base):
-    __tablename__ = "ranking_runs"
-    run_id = Column(String(36), primary_key=True)
-    run_date = Column(Date, nullable=False, index=True)
-    as_of_date = Column(Date, nullable=True)
-    status = Column(String(20), nullable=False, default="running", index=True)
-    algorithm_version = Column(String(20), nullable=False)
-    universe_size = Column(Integer, default=0)
-    result_count = Column(Integer, default=0)
-    failure_count = Column(Integer, default=0)
-    started_at = Column(DateTime, server_default=func.now(), nullable=False)
-    completed_at = Column(DateTime, nullable=True)
-    rankings = relationship("StockRanking", back_populates="run", cascade="all, delete-orphan")
-
-# Try to connect — graceful degradation if no DB available
-try:
-    engine = create_engine(DATABASE_URL, pool_size=10, max_overflow=20, pool_pre_ping=True)
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    DB_AVAILABLE = True
-except Exception as e:
-    print(f"[db] Database unavailable: {e}")
-    engine = None
-    SessionLocal = None
-    DB_AVAILABLE = False
-
-def create_tables():
-    if not DB_AVAILABLE:
-        return
-    Base.metadata.create_all(bind=engine)
+class JobRun(Base):
+    __tablename__ = "job_runs"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(30), nullable=False, index=True)
+    status = Column(String(10), nullable=False)  # running, success, failed
+    started_at = Column(DateTime, nullable=False)
+    finished_at = Column(DateTime)
+    detail = Column(Text)
+    __table_args__ = (
+        # The database, not application code, guarantees one running job per name.
+        Index("uq_job_runs_running", "name", unique=True,
+              sqlite_where=text("status = 'running'"),
+              postgresql_where=text("status = 'running'")),
+    )
 
 
-_health = {"checked_at": None, "available": False}
+class ChatLog(Base):
+    __tablename__ = "chat_log"
+    id = Column(Integer, primary_key=True)
+    request_id = Column(String(32), nullable=False)
+    question = Column(Text, nullable=False)
+    intent = Column(String(20))
+    status = Column(String(20), nullable=False)
+    verification = Column(String(20))
+    cached = Column(Boolean, nullable=False, default=False)
+    latency_ms = Column(Integer, nullable=False)
+    created_at = Column(DateTime, nullable=False, index=True)
 
 
-def database_available(max_age_seconds: int = 5) -> bool:
-    if not DB_AVAILABLE or engine is None:
-        return False
-    now = datetime.utcnow()
-    checked = _health["checked_at"]
-    if checked and now - checked < timedelta(seconds=max_age_seconds):
-        return bool(_health["available"])
+def make_engine(url: str):
+    if url.startswith("sqlite"):
+        path = url.removeprefix("sqlite:///")
+        if path and path != url and path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 15})
+
+        @event.listens_for(engine, "connect")
+        def _configure_sqlite(connection, _record):
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")  # readers are not blocked by the writer
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        return engine
+    return create_engine(url, pool_size=5, max_overflow=10, pool_pre_ping=True,
+                         connect_args={"connect_timeout": 5})
+
+
+engine = make_engine(settings.database_url)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def run_migrations() -> None:
+    """Bring the schema to the latest revision. Safe to run on every start."""
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config(str(BASE_DIR / "alembic.ini"))
+    config.attributes["embedded"] = True  # keep the application's logging setup
+    command.upgrade(config, "head")
+
+
+def database_ok() -> bool:
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-        available = True
+        return True
     except Exception:
-        available = False
-    _health.update(checked_at=now, available=available)
-    return available
-
-def get_db():
-    if SessionLocal is None or not database_available():
-        yield None
-        return
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        try:
-            db.close()
-        except:
-            pass
+        return False

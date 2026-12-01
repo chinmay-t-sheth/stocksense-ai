@@ -1,353 +1,96 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>StockSense AI</title>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0f1117; color: #e0e0e0; height: 100vh; display: flex; flex-direction: column; }
-    header { padding: 14px 24px; border-bottom: 1px solid #1e2230; display: flex; align-items: center; justify-content: space-between; }
-    header h1 { font-size: 17px; font-weight: 600; color: #fff; }
-    .header-right { display: flex; align-items: center; gap: 12px; }
-    .status { font-size: 11px; color: #4ade80; background: #052e16; padding: 2px 8px; border-radius: 4px; }
-    .clear-btn { font-size: 12px; color: #6b7280; background: none; border: 1px solid #2d3148; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
-    .clear-btn:hover { color: #e0e0e0; border-color: #4b5563; }
-
-    /* Main layout */
-    .main { display: flex; flex: 1; overflow: hidden; }
-
-    /* Chat panel */
-    #chat-panel { flex: 1; display: flex; flex-direction: column; border-right: 1px solid #1e2230; }
-    #chat { flex: 1; overflow-y: auto; padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; }
-    .msg { max-width: 680px; width: 100%; }
-    .msg.user { align-self: flex-end; }
-    .msg.user .bubble { background: #1e3a8a; color: #fff; border-radius: 12px 12px 2px 12px; padding: 10px 14px; font-size: 14px; }
-    .msg.bot .bubble { background: #1a1d2e; border: 1px solid #1e2230; border-radius: 12px 12px 12px 2px; padding: 12px 16px; font-size: 14px; line-height: 1.6; }
-    .msg .meta { font-size: 11px; color: #4b5563; margin-top: 5px; display: flex; gap: 10px; align-items: center; }
-    .badge { padding: 1px 6px; border-radius: 3px; font-size: 10px; font-weight: 700; text-transform: uppercase; }
-    .badge.high { background: #052e16; color: #4ade80; }
-    .badge.medium { background: #2d1f00; color: #fbbf24; }
-    .badge.low { background: #1f0f0f; color: #f87171; }
-    .examples { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 24px 12px; }
-    .examples button { background: #1a1d2e; border: 1px solid #2d3148; color: #9ca3af; border-radius: 6px; padding: 6px 12px; font-size: 12px; cursor: pointer; transition: all 0.15s; }
-    .examples button:hover { border-color: #3b82f6; color: #e0e0e0; }
-    #input-area { padding: 14px 24px; border-top: 1px solid #1e2230; display: flex; gap: 10px; }
-    #input-area input { flex: 1; background: #1a1d2e; border: 1px solid #2d3148; border-radius: 8px; padding: 11px 14px; color: #e0e0e0; font-size: 14px; outline: none; transition: border 0.15s; }
-    #input-area input:focus { border-color: #3b82f6; }
-    #input-area button { background: #2563eb; color: #fff; border: none; border-radius: 8px; padding: 11px 20px; font-size: 14px; font-weight: 500; cursor: pointer; }
-    #input-area button:hover { background: #1d4ed8; }
-    #input-area button:disabled { background: #1e2230; color: #4b5563; cursor: not-allowed; }
-    .thinking { color: #6b7280; font-style: italic; }
-    .query-type { color: #6b7280; text-transform: capitalize; }
-
-    /* Chart panel */
-    #chart-panel { width: 380px; display: flex; flex-direction: column; padding: 16px; gap: 12px; overflow-y: auto; }
-    .chart-header { font-size: 13px; font-weight: 600; color: #9ca3af; text-transform: uppercase; letter-spacing: 0.05em; }
-    .stock-selector { display: flex; gap: 8px; flex-wrap: wrap; }
-    .stock-selector button { background: #1a1d2e; border: 1px solid #2d3148; color: #9ca3af; border-radius: 5px; padding: 4px 10px; font-size: 11px; cursor: pointer; }
-    .stock-selector button.active { border-color: #3b82f6; color: #60a5fa; background: #1e3a5f; }
-    .period-selector { display: flex; gap: 6px; }
-    .period-selector button { background: #1a1d2e; border: 1px solid #2d3148; color: #9ca3af; border-radius: 5px; padding: 3px 10px; font-size: 11px; cursor: pointer; }
-    .period-selector button.active { border-color: #3b82f6; color: #60a5fa; }
-    .chart-container { background: #1a1d2e; border: 1px solid #1e2230; border-radius: 8px; padding: 12px; }
-    .chart-meta { display: flex; justify-content: space-between; font-size: 11px; color: #6b7280; margin-bottom: 8px; }
-    .chart-price { font-size: 20px; font-weight: 700; color: #fff; }
-    .chart-change { font-size: 12px; padding: 2px 6px; border-radius: 4px; }
-    .chart-change.up { background: #052e16; color: #4ade80; }
-    .chart-change.down { background: #1f0f0f; color: #f87171; }
-    canvas { max-height: 180px; }
-    .loading-chart { color: #4b5563; font-size: 12px; text-align: center; padding: 40px 0; }
-  </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>StockSense: NSE stock research</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <header>
-    <h1>📈 StockSense AI</h1>
-    <div class="header-right">
-      <span class="status">● NSE Stock Research</span>
-      <button class="clear-btn" onclick="clearChat()">Clear chat</button>
-    </div>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#/ask">StockSense</a>
+    <nav aria-label="Main">
+      <a href="#/ask" data-nav="ask">Ask</a>
+      <a href="#/screener" data-nav="screener">Screener</a>
+      <a href="#/rankings" data-nav="rankings">Rankings</a>
+    </nav>
+    <p id="data-status" class="data-status" role="status">Checking data…</p>
   </header>
 
-  <div class="main">
-    <!-- Chat Panel -->
-    <div id="chat-panel">
-      <div id="chat">
-        <div class="msg bot">
-          <div class="bubble">Ask about supported NSE stocks — fundamentals, comparisons, sector analysis, or market trends. I remember context across your questions.</div>
+  <main id="main" tabindex="-1">
+    <section id="view-ask" class="view ask" aria-labelledby="ask-title" hidden>
+      <div class="ask-head">
+        <h1 id="ask-title">Ask about 50 NSE companies</h1>
+        <button type="button" id="new-chat" class="button ghost" hidden>New chat</button>
+      </div>
+      <div id="intro" class="intro">
+        <p>Figures come from stored provider data and are listed under every answer. Try one:</p>
+        <ul id="examples" class="chips"></ul>
+      </div>
+      <p id="ask-disabled" class="banner warn" hidden>
+        Written answers are switched off because no language model key is configured.
+        The <a href="#/screener">Screener</a> and <a href="#/rankings">Rankings</a> still work.
+      </p>
+      <ol id="conversation" class="conversation"></ol>
+      <form id="composer" class="composer">
+        <div id="context" class="context" hidden>
+          <span id="context-text"></span>
+          <button type="button" id="context-clear" class="link">Start fresh topic</button>
         </div>
-      </div>
-      <div class="examples">
-        <button onclick="ask('Tell me about TCS fundamentals')">TCS fundamentals</button>
-        <button onclick="ask('Compare RELIANCE and INFY')">RELIANCE vs INFY</button>
-        <button onclick="ask('Which stocks have high ROE?')">High ROE stocks</button>
-        <button onclick="ask('How is the banking sector performing?')">Banking sector</button>
-        <button onclick="ask('Best dividend yield stocks')">Dividend stocks</button>
-      </div>
-      <div id="input-area">
-        <input id="q" type="text" placeholder="Ask about supported NSE stocks..." onkeydown="if(event.key==='Enter') send()" />
-        <button id="btn" onclick="send()">Ask</button>
-      </div>
-    </div>
-
-    <!-- Chart Panel -->
-    <div id="chart-panel">
-      <div class="chart-header">Price Chart</div>
-      <div class="stock-selector" id="stock-selector">
-        <button class="active" onclick="loadChart('TCS', this)">TCS</button>
-        <button onclick="loadChart('RELIANCE', this)">RELIANCE</button>
-        <button onclick="loadChart('INFY', this)">INFY</button>
-        <button onclick="loadChart('HDFCBANK', this)">HDFCBANK</button>
-        <button onclick="loadChart('ICICIBANK', this)">ICICIBANK</button>
-        <button onclick="loadChart('WIPRO', this)">WIPRO</button>
-      </div>
-      <div class="period-selector">
-        <button onclick="changePeriod('1mo', this)">1M</button>
-        <button class="active" onclick="changePeriod('3mo', this)">3M</button>
-        <button onclick="changePeriod('6mo', this)">6M</button>
-        <button onclick="changePeriod('1y', this)">1Y</button>
-      </div>
-      <div class="chart-container">
-        <div class="chart-meta">
-          <span id="chart-symbol">TCS</span>
-          <span id="chart-change-badge" class="chart-change up">--</span>
+        <div class="composer-row">
+          <label for="question" class="sr-only">Your question</label>
+          <textarea id="question" rows="1" maxlength="500"
+                    placeholder="e.g. Which IT companies have the highest ROE?"></textarea>
+          <button type="submit" id="send" class="button primary">Ask</button>
         </div>
-        <div id="chart-price" class="chart-price">--</div>
-        <div id="chart-loading" class="loading-chart">Loading chart...</div>
-        <canvas id="priceChart" style="display:none"></canvas>
+        <p class="hint">Enter to send, Shift+Enter for a new line. Research information only, not advice.</p>
+      </form>
+    </section>
+
+    <section id="view-screener" class="view" aria-labelledby="screener-title" hidden>
+      <h1 id="screener-title">Screener</h1>
+      <p class="lead">Sort and filter company figures. Select a column heading to sort, or a company for details.</p>
+      <div class="filters">
+        <label>Search
+          <input id="screener-search" type="search" placeholder="Name or symbol">
+        </label>
+        <label>Sector
+          <select id="screener-sector"><option value="">All sectors</option></select>
+        </label>
+        <p id="screener-count" class="count" role="status"></p>
       </div>
-    </div>
-  </div>
+      <div id="screener-body" class="panel"></div>
+    </section>
 
-  <script>
-    let history = [];
-    let currentSymbol = 'TCS';
-    let currentPeriod = '3mo';
-    let chartInstance = null;
-    let activeController = null;
-    const sessionId = crypto.randomUUID();
+    <section id="view-rankings" class="view" aria-labelledby="rankings-title" hidden>
+      <h1 id="rankings-title">Intraday behaviour ranking</h1>
+      <p class="lead">Ranks stocks on past 5-minute price movement: how often the daily move was large
+        (movement score) and how steadily price trended (trend score). It has not been backtested and is
+        not a forecast or a trade signal.</p>
+      <div id="rankings-meta"></div>
+      <div class="filters" id="rankings-filters" hidden>
+        <label>Search
+          <input id="rankings-search" type="search" placeholder="Symbol">
+        </label>
+        <label>Large-move bias
+          <select id="rankings-bias">
+            <option value="">Any</option>
+            <option value="UPWARD">Upward</option>
+            <option value="DOWNWARD">Downward</option>
+            <option value="BOTH SIDES">Both sides</option>
+          </select>
+        </label>
+        <p id="rankings-count" class="count" role="status"></p>
+      </div>
+      <div id="rankings-body" class="panel"></div>
+    </section>
 
-    // Load initial chart
-    loadChart('TCS', document.querySelector('.stock-selector .active'));
-
-    function ask(query) {
-      document.getElementById('q').value = query;
-      send();
-
-      // Auto-load chart for mentioned stocks
-      const stocks = ['TCS', 'RELIANCE', 'INFY', 'HDFCBANK', 'ICICIBANK', 'WIPRO'];
-      for (const s of stocks) {
-        if (query.toUpperCase().includes(s)) {
-          loadChart(s);
-          break;
-        }
-      }
-    }
-
-    function clearChat() {
-      if (activeController) activeController.abort();
-      history = [];
-      const chat = document.getElementById('chat');
-      chat.innerHTML = `<div class="msg bot"><div class="bubble">Chat cleared. Ask me anything about NSE stocks.</div></div>`;
-    }
-
-    async function loadChart(symbol, btn) {
-      currentSymbol = symbol;
-
-      // Update active button
-      if (btn) {
-        document.querySelectorAll('.stock-selector button').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-      }
-
-      document.getElementById('chart-symbol').textContent = symbol;
-      document.getElementById('chart-loading').style.display = 'block';
-      document.getElementById('priceChart').style.display = 'none';
-
-      try {
-        const res = await fetch(`/stocks/${symbol}/history?period=${currentPeriod}`);
-        const data = await res.json();
-
-        if (!res.ok) {
-          document.getElementById('chart-loading').textContent = 'No data available';
-          return;
-        }
-
-        const closes = data.close;
-        const first = closes[0];
-        const last = closes[closes.length - 1];
-        const change = ((last - first) / first * 100).toFixed(2);
-        const isUp = change >= 0;
-
-        document.getElementById('chart-price').textContent = `₹${last.toLocaleString('en-IN')}`;
-        const badge = document.getElementById('chart-change-badge');
-        badge.textContent = `${isUp ? '+' : ''}${change}%`;
-        badge.className = `chart-change ${isUp ? 'up' : 'down'}`;
-
-        document.getElementById('chart-loading').style.display = 'none';
-        const canvas = document.getElementById('priceChart');
-        canvas.style.display = 'block';
-
-        if (chartInstance) chartInstance.destroy();
-
-        chartInstance = new Chart(canvas, {
-          type: 'line',
-          data: {
-            labels: data.dates,
-            datasets: [{
-              data: closes,
-              borderColor: isUp ? '#4ade80' : '#f87171',
-              backgroundColor: isUp ? 'rgba(74,222,128,0.08)' : 'rgba(248,113,113,0.08)',
-              borderWidth: 1.5,
-              pointRadius: 0,
-              fill: true,
-              tension: 0.3
-            }]
-          },
-          options: {
-            responsive: true,
-            plugins: { legend: { display: false }, tooltip: {
-              callbacks: {
-                label: ctx => `₹${ctx.parsed.y.toLocaleString('en-IN')}`
-              }
-            }},
-            scales: {
-              x: {
-                ticks: {
-                  color: '#4b5563', maxTicksLimit: 5, font: { size: 10 },
-                  callback: function(val, idx) {
-                    return data.dates[idx] ? data.dates[idx].slice(5) : '';
-                  }
-                },
-                grid: { color: '#1e2230' }
-              },
-              y: {
-                ticks: { color: '#4b5563', font: { size: 10 },
-                  callback: val => `₹${val.toLocaleString('en-IN')}`
-                },
-                grid: { color: '#1e2230' }
-              }
-            }
-          }
-        });
-      } catch(e) {
-        document.getElementById('chart-loading').textContent = 'Failed to load chart';
-      }
-    }
-
-    function changePeriod(period, btn) {
-      currentPeriod = period;
-      document.querySelectorAll('.period-selector button').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      loadChart(currentSymbol);
-    }
-
-    async function send() {
-      const input = document.getElementById('q');
-      const btn = document.getElementById('btn');
-      const query = input.value.trim();
-      if (!query) return;
-
-      input.value = '';
-      btn.disabled = true;
-
-      appendMsg('user', query);
-      const thinking = appendMsg('bot', '');
-      const bubble = thinking.querySelector('.bubble');
-      const meta = thinking.querySelector('.meta');
-      bubble.innerHTML = '<span class="thinking">▋</span>';
-
-      try {
-        activeController = new AbortController();
-        const res = await fetch('/query/stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query, history: history.slice(-8), session_id: sessionId }),
-          signal: activeController.signal
-        });
-        if (!res.ok) {
-          const error = await res.json().catch(() => ({}));
-          throw new Error(error.detail || `Request failed (${res.status})`);
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let fullText = '';
-        let eventType = '';
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop();
-
-          for (const line of lines) {
-            if (line.startsWith('event: ')) {
-              eventType = line.slice(7).trim();
-              continue;
-            }
-
-            if (line.startsWith('data: ')) {
-              const data = line.slice(6);
-              try {
-                const parsed = JSON.parse(data);
-                if (eventType === 'error') {
-                  throw new Error(parsed.detail || 'Query service unavailable');
-                }
-                if (parsed.t !== undefined) {
-                  fullText += parsed.t.replace(/\\n/g, '\n');
-                  bubble.innerHTML = fullText
-                    .replace(/&/g, '&amp;')
-                    .replace(/</g, '&lt;')
-                    .replace(/>/g, '&gt;')
-                    .replace(/\n/g, '<br>');
-                  document.getElementById('chat').scrollTop =
-                    document.getElementById('chat').scrollHeight;
-                } else if (parsed.confidence) {
-                  history = parsed.history || history;
-                  const conf = parsed.confidence;
-                  const qtype = (parsed.query_type || '').replace('_', ' ');
-                  meta.innerHTML = `
-                    <span class="badge ${conf.confidence_label}">${conf.confidence_label}</span>
-                    <span class="query-type">${qtype}</span>
-                    <span>score ${conf.confidence_score}</span>
-                  `;
-                }
-              } catch(e) {
-                if (eventType === 'error') throw e;
-              }
-            }
-          }
-        }
-      } catch (e) {
-        bubble.textContent = e.name === 'AbortError' ? 'Request cancelled.' : e.message;
-      } finally {
-        activeController = null;
-      }
-
-      btn.disabled = false;
-      input.focus();
-    }
-
-    function appendMsg(role, text) {
-      const chat = document.getElementById('chat');
-      const div = document.createElement('div');
-      div.className = `msg ${role}`;
-      const bubble = document.createElement('div');
-      bubble.className = 'bubble';
-      bubble.textContent = text;
-      const meta = document.createElement('div');
-      meta.className = 'meta';
-      div.appendChild(bubble);
-      div.appendChild(meta);
-      chat.appendChild(div);
-      chat.scrollTop = chat.scrollHeight;
-      return div;
-    }
-  </script>
+    <section id="view-company" class="view" aria-live="polite" hidden></section>
+  </main>
+  <noscript><p class="banner warn">This application needs JavaScript.</p></noscript>
 </body>
 </html>

@@ -1,48 +1,30 @@
-"""Explicit administrative maintenance commands."""
+"""Maintenance commands: migrate the database, or run a background job now."""
 
 import argparse
-import getpass
+import logging
 
-from auth import hash_password
-from database import SessionLocal, User, database_available
-
-
-def create_or_update_admin(db, username: str, password: str) -> User:
-    username = username.strip().casefold()
-    if len(username) < 3:
-        raise ValueError("username must contain at least 3 characters")
-    if len(password) < 12:
-        raise ValueError("admin password must contain at least 12 characters")
-    user = db.query(User).filter(User.username == username).first()
-    if user is None:
-        user = User(username=username, password_hash=hash_password(password))
-        db.add(user)
-    else:
-        user.password_hash = hash_password(password)
-    user.is_active = True
-    user.is_admin = True
-    db.commit()
-    db.refresh(user)
-    return user
+from database import SessionLocal, run_migrations
+from jobs import JOBS, run_job
+from store import seed_from_snapshot
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="StockSense administration")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    create_admin = subparsers.add_parser("create-admin")
-    create_admin.add_argument("username")
-    args = parser.parse_args()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="StockSense maintenance")
+    parser.add_argument("command", choices=["migrate", *JOBS],
+                        help="migrate: update the schema; refresh: fetch company data; "
+                             "rank: publish the intraday ranking")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-    if not database_available(max_age_seconds=0):
-        parser.error("database is unavailable")
-    password = getpass.getpass("Admin password: ")
-    confirmation = getpass.getpass("Confirm password: ")
-    if password != confirmation:
-        parser.error("passwords do not match")
+    run_migrations()
     with SessionLocal() as db:
-        user = create_or_update_admin(db, args.username, password)
-    print(f"Administrator ready: {user.username}")
-    return 0
+        seed_from_snapshot(db)
+    if args.command == "migrate":
+        print("Database is up to date.")
+        return 0
+    outcome = run_job(args.command)
+    print(f"{args.command}: {outcome}")
+    return 0 if outcome == "success" else 1
 
 
 if __name__ == "__main__":
